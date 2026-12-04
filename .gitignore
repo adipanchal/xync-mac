@@ -1,0 +1,12 @@
+# python (tools/)
+tools/.venv/
+__pycache__/
+*.pyc
+
+# xcode
+build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+
+.DS_Store

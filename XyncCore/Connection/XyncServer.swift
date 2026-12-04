@@ -1,0 +1,481 @@
+import Foundation
+import Network
+
+/// What the menu bar UI shows. Published on the main queue.
+public struct XyncState: Equatable {
+    public struct Phone: Equatable, Identifiable {
+        public let deviceId: String
+        public var name: String
+        public var connected: Bool
+        /// The user disconnected it on this Mac; it stays paired and away until they connect it again.
+        public var paused = false
+        public var address: String?
+        public var battery: BatteryView?
+        public var dndOn: Bool?
+        public var id: String { deviceId }
+    }
+
+    public struct PairingPrompt: Equatable {
+        public let connectionId: UUID
+        public let phoneName: String
+        public let code: String
+        public var localConfirmed: Bool
+        public var phoneConfirmed: Bool
+    }
+
+    public var port: UInt16?
+    public var listening = false
+    public var phones: [Phone] = []
+    public var pairingModeUntil: Date?
+    /// While pairing mode is on: the xync://pair URI to show as a QR code (§4.12).
+    public var pairingQR: String?
+    public var pairing: PairingPrompt?
+    /// Set when a phone with a different protocolVersion connected ("Update the other app").
+    public var versionMismatch: String?
+    public var identityWarning: String?
+    public var clipboardEnabled = true
+    /// Recently shared text, newest first. Kept in memory only.
+    public var clipboardHistory: [ClipboardInfo] = []
+    public var clipboard: ClipboardInfo? { clipboardHistory.first }
+    public var notifications = NotificationsInfo()
+    public var transfers: [TransferInfo] = []
+    public var sms = SmsState()
+    public var phoneBook = PhoneBookState()
+    public var phoneFiles = PhoneFilesState()
+    public var call: CallInfo?
+    public var mirror = MirrorInfo()
+    public var callError: String?
+
+    public init() {}
+}
+
+/// Mac server (PROTOCOL.md §2.1): TCP listener on 52100 (or any free port), Bonjour `_xync._tcp`,
+/// UDP beacon, restart on network change / wake, pairing mode, one connection per phone.
+public final class XyncServer: @unchecked Sendable { // all state is confined to `queue`
+    public static let preferredPort: UInt16 = 52100
+    static let serviceType = "_xync._tcp"
+
+    public let identity: IdentityStore
+    public let pairing: PairingStore
+    /// Called on the main queue whenever the state changes.
+    public var onState: ((XyncState) -> Void)?
+
+    let queue = DispatchQueue(label: "xync.server")
+    private var features: [XyncFeature] = []
+    private var listener: NWListener?
+    private lazy var beacon = Beacon(queue: queue)
+    private lazy var watcher = NetworkWatcher(queue: queue)
+    private var pending: [UUID: PeerConnection] = [:]       // handshaking / pairing
+    private var active: [String: PeerConnection] = [:]      // authenticated, by phone deviceId
+    private var queues: [String: ActionQueue] = [:]
+    private var dedupes: [String: Dedupe] = [:]
+    private var phoneViews: [String: XyncState.Phone] = [:]
+    private var state = XyncState()
+    private var running = false
+    private var restartWork: DispatchWorkItem?
+    private var pairingTimer: DispatchWorkItem?
+    private var qrSecret: Data?   // §4.12: new each time pairing mode starts, forgotten when it ends
+    private var ttlTimer: DispatchSourceTimer?
+
+    public init(identity: IdentityStore = IdentityStore(), pairing: PairingStore = PairingStore()) {
+        self.identity = identity
+        self.pairing = pairing
+        state.identityWarning = identity.keychainError
+    }
+
+    // MARK: - Features
+
+    /// Plug in a feature module (call before or after start()).
+    public func register(_ feature: XyncFeature) {
+        queue.async { [self] in
+            features.append(feature)
+            feature.attach(to: self)
+        }
+    }
+
+    /// Send a plain message to every connected phone (on queue).
+    func broadcast(_ m: any XyncMessage) {
+        for c in active.values where c.phase == .paired { c.send(m) }
+    }
+
+    /// Send a plain message to one phone if it is connected (on queue).
+    func send(_ m: any XyncMessage, payload: Data = Data(), to deviceId: String) {
+        if let c = active[deviceId], c.phase == .paired { c.send(m, payload: payload) }
+    }
+
+    /// Queue an action for a phone (PROTOCOL.md §5.2): sent now if connected, else after reconnect
+    /// (within its TTL). The result arrives in `actionCompleted` of every feature.
+    func sendAction(_ m: any XyncMessage, payload: Data = Data(), to deviceId: String) {
+        let p = queue(for: deviceId).add(m, payload: payload)
+        if let c = active[deviceId], c.phase == .paired {
+            p.sent = true
+            c.send(m, payload: payload)
+        }
+    }
+
+    private func completed(_ m: any XyncMessage, ok: Bool, error: String?, deviceId: String) {
+        if !ok { Log.write("action \(type(of: m).type) to \(phoneName(deviceId) ?? deviceId) failed: \(error ?? "?")") }
+        for f in features { f.actionCompleted(m, ok: ok, error: error, deviceId: deviceId) }
+    }
+
+    /// Phones with a live paired session (on queue).
+    var connectedPhones: [String] { active.filter { $0.value.phase == .paired }.map(\.key) }
+
+    /// Measure the round trip to a phone (result in `rtt(for:)` once the pong arrives).
+    func ping(_ deviceId: String) { active[deviceId]?.sendPing() }
+    func rtt(for deviceId: String) -> Int? { active[deviceId]?.rttMs }
+
+    func phoneName(_ deviceId: String) -> String? { phoneViews[deviceId]?.name ?? pairing.phones.first { $0.deviceId == deviceId }?.name }
+
+    /// Change the UI state from a feature (on queue).
+    func mutateState(_ change: (inout XyncState) -> Void) {
+        change(&state)
+        publish()
+    }
+
+    // MARK: - Lifecycle
+
+    public func start() {
+        queue.async { [self] in
+            guard !running else { return }
+            running = true
+            watcher.onChange = { [weak self] reason in self?.scheduleRestart(reason) }
+            watcher.onSleep = { [weak self] in self?.stopNetworking(reason: "going to sleep") }
+            watcher.start()
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now() + 1, repeating: 1)
+            t.setEventHandler { [weak self] in self?.expireActions() }
+            t.resume()
+            ttlTimer = t
+            startNetworking(port: Self.preferredPort)
+        }
+    }
+
+    public func stop() {
+        queue.sync {
+            running = false
+            watcher.stop()
+            ttlTimer?.cancel()
+            stopNetworking(reason: "quit")
+        }
+    }
+
+    private func scheduleRestart(_ reason: String) {
+        restartWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, self.running else { return }
+            self.stopNetworking(reason: reason)
+            self.startNetworking(port: Self.preferredPort)
+        }
+        restartWork = w
+        event("Restarting: \(reason)")
+        queue.asyncAfter(deadline: .now() + 1.0, execute: w)
+    }
+
+    private func startNetworking(port: UInt16) {
+        let tcp = NWProtocolTCP.Options()
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 10
+        tcp.keepaliveInterval = 5
+        tcp.keepaliveCount = 3
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
+        params.allowLocalEndpointReuse = true
+        params.includePeerToPeer = false
+        do {
+            let l = port == 0 ? try NWListener(using: params) : try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
+            l.service = NWListener.Service(name: identity.name, type: Self.serviceType, domain: nil,
+                                           txtRecord: NWTXTRecord(["id": identity.deviceId, "v": "\(protocolVersion)"]))
+            l.stateUpdateHandler = { [weak self, weak l] st in
+                guard let self, let l, self.listener === l else { return }
+                switch st {
+                case .ready:
+                    let p = l.port?.rawValue ?? port
+                    self.state.port = p
+                    self.state.listening = true
+                    self.refreshPairingQR()
+                    self.beacon.start(deviceId: self.identity.deviceId, tcpPort: p, name: self.identity.name)
+                    self.event("Listening on port \(p)")
+                case .failed(let err):
+                    l.cancel()
+                    self.listener = nil
+                    self.state.listening = false
+                    if port != 0, case .posix(let code) = err, code == .EADDRINUSE {
+                        self.event("Port \(port) is busy; using a free port")
+                        self.startNetworking(port: 0)
+                    } else {
+                        self.event("Listener failed: \(err); retrying")
+                        self.scheduleRestart("listener failed")
+                    }
+                default: break
+                }
+            }
+            l.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
+            listener = l
+            l.start(queue: queue)
+        } catch {
+            if port != 0 { startNetworking(port: 0) } else { event("Cannot listen: \(error)"); scheduleRestart("listen error") }
+        }
+    }
+
+    private func stopNetworking(reason: String) {
+        beacon.stop()
+        listener?.cancel()
+        listener = nil
+        state.listening = false
+        for c in Array(pending.values) + Array(active.values) { c.close(reason) }
+        publish()
+    }
+
+    private func accept(_ conn: NWConnection) {
+        let c = PeerConnection(connection: conn, queue: queue, server: self, identity: identity)
+        pending[c.id] = c
+        c.start()
+    }
+
+    // MARK: - Called by PeerConnection (on queue)
+
+    enum Classification { case known, paused, pairing, reject }
+
+    func classify(_ hello: Hello) -> Classification {
+        if let p = pairing.find(deviceId: hello.deviceId, identityPub: hello.identityPub) {
+            if p.name != hello.name { pairing.save(hello) } // keep the display name current
+            return pairing.isPaused(p.deviceId) ? .paused : .known
+        }
+        if let until = state.pairingModeUntil, until > Date() { return .pairing }
+        return .reject
+    }
+
+    func snapshot() -> SyncSnapshot {
+        var s = SyncSnapshot(notifications: [], dnd: DndView(on: false)) // Mac Focus state arrives in M7
+        for f in features { f.contribute(to: &s) }
+        return s
+    }
+
+    func queue(for deviceId: String) -> ActionQueue {
+        if let q = queues[deviceId] { return q }
+        let q = ActionQueue(); queues[deviceId] = q; return q
+    }
+
+    func dedupe(for deviceId: String) -> Dedupe {
+        if let d = dedupes[deviceId] { return d }
+        let d = Dedupe(); dedupes[deviceId] = d; return d
+    }
+
+    func versionMismatch(peerVersion: Int, phoneName: String) {
+        state.versionMismatch = "\(phoneName) uses protocol v\(peerVersion), this Mac v\(protocolVersion). Update the other app."
+        publish()
+    }
+
+    private func endPairingMode() {
+        state.pairingModeUntil = nil
+        state.pairingQR = nil
+        qrSecret = nil
+    }
+
+    /// The QR's URI from the current secret, addresses and port (on queue).
+    private func refreshPairingQR(publishing: Bool = true) {
+        guard let secret = qrSecret, let pub = Data(base64Encoded: identity.publicKeyBase64) else { return }
+        let addrs = state.port.map { port in Beacon.localIPv4().map { "\($0):\(port)" } } ?? []
+        state.pairingQR = QRPairing.uri(deviceId: identity.deviceId, name: identity.name, identityPub: pub,
+                                        secret: secret, addresses: addrs)
+        if publishing { publish() }
+    }
+
+    /// Whether a phone's QR proof matches the code on screen (§4.12). False when pairing mode is off.
+    func checkQRProof(_ proof: String, transcript: Data) -> Bool {
+        guard let secret = qrSecret, let until = state.pairingModeUntil, until > Date() else { return false }
+        return QRPairing.verify(proof, secret: secret, transcript: transcript)
+    }
+
+    func pairingStarted(_ c: PeerConnection) {
+        guard let h = c.peerHello, let k = c.keys else { return }
+        state.pairing = .init(connectionId: c.id, phoneName: h.name, code: k.code, localConfirmed: false, phoneConfirmed: false)
+        publish()
+    }
+
+    func pairingUpdated(_ c: PeerConnection) {
+        guard state.pairing?.connectionId == c.id else { return }
+        state.pairing?.localConfirmed = c.localConfirmed
+        state.pairing?.phoneConfirmed = c.remoteConfirmed
+        publish()
+    }
+
+    func paired(_ c: PeerConnection, peer: Hello) {
+        pairing.save(peer)
+        pairing.setPaused(peer.deviceId, false)
+        state.pairing = nil
+        endPairingMode()
+        pairingTimer?.cancel()
+        event("Paired with \(peer.name)")
+    }
+
+    /// The phone's user asked to connect (§4.11).
+    func resumed(_ c: PeerConnection) {
+        guard let h = c.peerHello else { return }
+        pairing.setPaused(h.deviceId, false)
+        Log.write("\(h.name) was reconnected on the phone")
+    }
+
+    func connectionAuthenticated(_ c: PeerConnection) {
+        guard let h = c.peerHello else { return }
+        pending[c.id] = nil
+        if let old = active[h.deviceId], old !== c {
+            old.fail("replaced", reason: "replaced by a newer connection") // §4.10
+        }
+        active[h.deviceId] = c
+        var v = phoneViews[h.deviceId] ?? .init(deviceId: h.deviceId, name: h.name, connected: true)
+        v.name = h.name
+        v.connected = true
+        v.address = c.remoteAddress
+        phoneViews[h.deviceId] = v
+        state.versionMismatch = nil
+        event("Connected to \(h.name) (\(c.remoteAddress))")
+    }
+
+    func connectionClosed(_ c: PeerConnection, reason: String) {
+        pending[c.id] = nil
+        if state.pairing?.connectionId == c.id { state.pairing = nil }
+        if let h = c.peerHello, active[h.deviceId] === c {
+            active[h.deviceId] = nil
+            phoneViews[h.deviceId]?.connected = false
+            phoneViews[h.deviceId]?.address = nil
+            for p in queue(for: h.deviceId).dropNonRetry() { completed(p.message, ok: false, error: "disconnected", deviceId: h.deviceId) }
+            event("Disconnected from \(h.name): \(reason)")
+        } else {
+            publish()
+        }
+    }
+
+    /// Feature messages from a phone.
+    func handle(_ m: any XyncMessage, payload: Data, from c: PeerConnection) -> FeatureResult {
+        guard let id = c.peerHello?.deviceId else { return .notMine }
+        switch m {
+        case let s as SyncSnapshot:
+            phoneViews[id]?.battery = s.battery
+            phoneViews[id]?.dndOn = s.dnd.on
+            publish()
+            for f in features { f.peerSnapshot(s, from: id) }
+            return .handled(nil)
+        case let b as BatteryMsg:
+            phoneViews[id]?.battery = BatteryView(level: b.level, charging: b.charging)
+            publish()
+            return .handled(nil)
+        default:
+            for f in features {
+                let r = f.handle(m, payload: payload, from: id)
+                if case .notMine = r { continue }
+                return r
+            }
+            return .notMine
+        }
+    }
+
+    func acked(_ ack: Ack, pending: ActionQueue.Pending, from c: PeerConnection) {
+        guard let id = c.peerHello?.deviceId else { return }
+        completed(pending.message, ok: ack.ok, error: ack.error, deviceId: id)
+    }
+
+    private func expireActions() {
+        for (id, q) in queues { for p in q.expired() { completed(p.message, ok: false, error: "expired", deviceId: id) } }
+        if let until = state.pairingModeUntil, until <= Date() {
+            endPairingMode()
+            publish()
+        }
+    }
+
+    // MARK: - UI actions (any thread)
+
+    /// Whether any phone is paired, read on the server queue; `done` runs on the main queue.
+    public func hasPairedPhones(_ done: @escaping @Sendable (Bool) -> Void) {
+        queue.async { [pairing] in
+            let any = !pairing.phones.isEmpty
+            DispatchQueue.main.async { done(any) }
+        }
+    }
+
+    public func startPairingMode() {
+        queue.async { [self] in
+            state.pairingModeUntil = Date().addingTimeInterval(120)
+            var rng = SystemRandomNumberGenerator() // cryptographically secure on Apple platforms
+            qrSecret = Data((0..<16).map { _ in UInt8.random(in: .min ... .max, using: &rng) })
+            refreshPairingQR(publishing: false)
+            event("Pairing mode on for 2 minutes")
+        }
+    }
+
+    public func cancelPairingMode() {
+        queue.async { [self] in
+            endPairingMode()
+            if let p = state.pairing, let c = pending[p.connectionId] { c.rejectPairing() }
+            publish()
+        }
+    }
+
+    public func confirmPairing() {
+        Log.write("UI: Confirm pairing clicked")
+        queue.async { [self] in
+            guard let p = state.pairing else { Log.write("confirm: no pairing prompt"); return }
+            Log.write("confirm: pending=\(pending[p.connectionId] != nil)")
+            (pending[p.connectionId] ?? active.values.first { $0.id == p.connectionId })?.confirmPairing()
+        }
+    }
+
+    public func rejectPairing() {
+        Log.write("UI: Reject pairing clicked")
+        queue.async { [self] in
+            guard let p = state.pairing else { return }
+            (pending[p.connectionId] ?? active.values.first { $0.id == p.connectionId })?.rejectPairing()
+            state.pairing = nil
+            publish()
+        }
+    }
+
+    /// Disconnect without unpairing; lasts until `connect`, or until the user reconnects on the phone (§4.11).
+    public func disconnect(deviceId: String) {
+        queue.async { [self] in
+            pairing.setPaused(deviceId, true)
+            active[deviceId]?.fail("paused", "Disconnected on the Mac", reason: "disconnected by the user")
+            event("Disconnect clicked")
+        }
+    }
+
+    /// Undo `disconnect`: the phone's next try succeeds.
+    public func connect(deviceId: String) {
+        queue.async { [self] in
+            pairing.setPaused(deviceId, false)
+            event("Connect clicked")
+        }
+    }
+
+    public func forget(deviceId: String) {
+        queue.async { [self] in
+            pairing.forget(deviceId)
+            phoneViews[deviceId] = nil
+            active[deviceId]?.fail("not_paired", "This Mac forgot the phone", reason: "forgotten")
+            event("Forgot phone")
+        }
+    }
+
+    public func dismissVersionWarning() {
+        queue.async { [self] in state.versionMismatch = nil; publish() }
+    }
+
+    // MARK: - State
+
+    private func event(_ text: String) {
+        Log.write(text)
+        publish()
+    }
+
+    private func publish() {
+        var s = state
+        s.phones = pairing.phones.map { p in
+            var v = phoneViews[p.deviceId] ?? .init(deviceId: p.deviceId, name: p.name, connected: false)
+            v.paused = pairing.isPaused(p.deviceId)
+            return v
+        }
+        let cb = onState
+        DispatchQueue.main.async { cb?(s) }
+    }
+}

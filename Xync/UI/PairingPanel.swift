@@ -1,0 +1,68 @@
+import AppKit
+import XyncCore
+import SwiftUI
+
+/// Floating window with the 6-digit code, shown even when the menu bar popover is closed.
+@MainActor
+final class PairingPanelController {
+    private var panel: NSPanel?
+    private var shownFor: UUID?
+
+    func show(prompt: XyncState.PairingPrompt?, confirm: @escaping () -> Void, reject: @escaping () -> Void) {
+        guard let prompt else {
+            panel?.close(); panel = nil; shownFor = nil
+            return
+        }
+        let view = PairingView(prompt: prompt, confirm: confirm, reject: reject)
+        if let panel, shownFor == prompt.connectionId {
+            (panel.contentView as? FirstClickHostingView<PairingView>)?.rootView = view
+            return
+        }
+        panel?.close()
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 280),
+                        styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+        p.title = "Connect phone"
+        p.titlebarAppearsTransparent = true
+        p.isReleasedWhenClosed = false
+        p.level = .floating
+        p.contentView = FirstClickHostingView(rootView: view)
+        p.center()
+        NSApp.activate()
+        p.makeKeyAndOrderFront(nil)
+        p.orderFrontRegardless()
+        panel = p
+        shownFor = prompt.connectionId
+    }
+}
+
+struct PairingView: View {
+    let prompt: XyncState.PairingPrompt
+    let confirm: () -> Void
+    let reject: () -> Void
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Text("Connect \(prompt.phoneName)?").font(.title3.weight(.semibold))
+            Text("Make sure your phone shows the same number:").font(.callout).foregroundStyle(.secondary)
+            Text(String(prompt.code.prefix(3)) + " " + String(prompt.code.suffix(3)))
+                .font(.system(size: 40, weight: .bold, design: .monospaced))
+                .padding(.horizontal, 22).padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color.accentColor.opacity(0.18)))
+            Text(prompt.localConfirmed && !prompt.phoneConfirmed ? "Now tap \u{201C}Yes, connect\u{201D} on your phone…"
+                 : prompt.phoneConfirmed && !prompt.localConfirmed ? "Your phone said yes. Click Connect if the numbers match."
+                 : "Only connect if the numbers match. This keeps strangers out.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("Cancel", role: .cancel, action: reject)
+                Button("Connect", action: confirm).keyboardShortcut(.defaultAction).disabled(prompt.localConfirmed)
+            }
+        }
+        .padding(24)
+        .frame(width: 360)
+    }
+}
+
+/// Buttons react to the first click even when the (menu bar) app isn't active yet.
+final class FirstClickHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}

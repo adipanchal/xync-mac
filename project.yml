@@ -1,0 +1,99 @@
+# XcodeGen spec. The generated Xync.xcodeproj is committed, so xcodegen is only needed
+# when this file changes:  cd mac && xcodegen
+name: Xync
+options:
+  bundleIdPrefix: com.theadidev
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    ENABLE_HARDENED_RUNTIME: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  XyncCore:
+    type: framework
+    platform: macOS
+    sources: [XyncCore]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.theadidev.xync.core
+        GENERATE_INFOPLIST_FILE: YES
+        SKIP_INSTALL: YES
+  Xync:
+    type: application
+    platform: macOS
+    sources: [Xync]
+    dependencies:
+      - target: XyncCore
+      - target: XyncShare
+    info:
+      path: Xync/Info.plist
+      properties:
+        CFBundleDisplayName: Xync
+        CFBundleShortVersionString: "2.0"
+        CFBundleVersion: "2"
+        LSApplicationCategoryType: public.app-category.utilities
+        LSUIElement: true
+        NSLocalNetworkUsageDescription: Xync finds and talks to your phone on the local network.
+        NSPhotoLibraryUsageDescription: When your desktop picture comes from Photos, Xync shows it on your phone.
+        NSBonjourServices: [_xync._tcp]
+        CFBundleURLTypes:
+          - CFBundleURLName: com.theadidev.xync.mac
+            CFBundleURLSchemes: [xync]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.theadidev.xync.mac
+        PRODUCT_NAME: Xync
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_APP_SANDBOX: NO
+  XyncShare:
+    type: app-extension
+    platform: macOS
+    sources: [XyncShare]
+    info:
+      path: XyncShare/Info.plist
+      properties:
+        CFBundleDisplayName: Send to Phone
+        CFBundleShortVersionString: "2.0"
+        CFBundleVersion: "2"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsFileWithMaxCount: 20
+    entitlements:
+      path: XyncShare/XyncShare.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.files.user-selected.read-only: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.theadidev.xync.mac.share
+        PRODUCT_NAME: XyncShare
+  XyncCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources: [XyncCoreTests]
+    dependencies:
+      - target: XyncCore
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.theadidev.xync.coretests
+schemes:
+  Xync:
+    build:
+      targets:
+        Xync: all
+        XyncCoreTests: [test]
+    test:
+      targets: [XyncCoreTests]
+    run:
+      config: Debug

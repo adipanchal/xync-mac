@@ -1,0 +1,65 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.24,0.24,0.25,1",
+      "srgb:0,0,0,1"
+    ],
+    "orientation": {
+      "start": {
+        "x": 0.1,
+        "y": 0
+      },
+      "stop": {
+        "x": 0.6,
+        "y": 0.6
+      }
+    }
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "arc-glass.svg",
+          "name": "Arc (glass)",
+          "glass": true
+        }
+      ],
+      "name": "Glass",
+      "blur-material": 0.25,
+      "specular": true,
+      "lighting": "individual",
+      "shadow": {
+        "kind": "layer-color",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.65
+      }
+    },
+    {
+      "layers": [
+        {
+          "image-name": "arch-outline.svg",
+          "name": "Arch (outline)",
+          "glass": true
+        }
+      ],
+      "name": "Back",
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.4
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}
