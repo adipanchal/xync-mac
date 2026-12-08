@@ -1,0 +1,17 @@
+{
+  "type": "player.state",
+  "id": "00000000-0000-4000-8000-0000000000d2",
+  "ts": 1764432000820,
+  "active": true,
+  "app": "com.google.android.youtube",
+  "appName": "YouTube",
+  "title": "Live: city at night",
+  "playing": false,
+  "positionMs": 0,
+  "speed": 0.5,
+  "actions": [
+    "play"
+  ],
+  "artKey": "9f2c1e",
+  "payloadSize": 0
+}

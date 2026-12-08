@@ -13,12 +13,15 @@ struct SettingsPage: View {
     @State private var loginError: String?
     @State private var forget: XyncState.Phone?
     @AppStorage(Ringer.enabledKey) private var ringOnMac = true
+    @AppStorage(AppModel.menuBarKey) private var showInMenuBar = true
     @AppStorage(Tone.ringtoneKey) private var ringtone = ""
     @AppStorage(Tone.messageToneKey) private var messageTone = ""
+    @AppStorage(Tone.notificationToneKey) private var notificationTone = Tone.sameAsMessage
     @StateObject private var preview = TonePreview()
     @State private var ringtones = Tone.ringtones()
     @State private var messageTones = Tone.messageTones()
     @State private var toneError: String?
+    @ObservedObject private var updater = Updater.shared
 
     var body: some View {
         let s = model.state
@@ -75,16 +78,22 @@ struct SettingsPage: View {
                 }
                 TonePicker(symbol: "message.fill", color: .green, title: "Message Tone", key: Tone.messageToneKey, standard: "Standard",
                            allowsNone: true, groups: messageTones, selection: Binding(get: { messageTone }, set: setMessageTone), preview: preview)
+                TonePicker(symbol: "bell.badge.fill", color: .red, title: "Other Notifications", key: Tone.notificationToneKey, standard: "Standard",
+                           same: "Same as Message Tone", allowsNone: true, groups: messageTones,
+                           selection: Binding(get: { notificationTone }, set: setNotificationTone), preview: preview)
             } header: {
                 Text("Sounds")
             } footer: {
-                Footer(toneError ?? "The message tone plays for texts and chat messages. Other notifications use the standard sound.",
+                Footer(toneError ?? "Message Tone plays for texts and chat messages. Other Notifications covers everything else from your phone, like missed calls, payments and app alerts.",
                        warn: toneError != nil)
             }
 
             Section {
                 Toggle(isOn: Binding(get: { loginItem }, set: setLoginItem)) {
                     RowLabel(symbol: "power", color: .gray, title: "Open at Login")
+                }
+                Toggle(isOn: $showInMenuBar) {
+                    RowLabel(symbol: "menubar.rectangle", color: .purple, title: "Show in Menu Bar")
                 }
                 LabeledContent {
                     Button("Show in Finder") { model.openReceivedFiles() }
@@ -95,7 +104,10 @@ struct SettingsPage: View {
             } header: {
                 Text("General")
             } footer: {
-                Footer(loginError ?? "Opening at login keeps your phone connected from the moment you sign in.", warn: loginError != nil)
+                Footer(loginError ?? (showInMenuBar
+                    ? "Opening at login keeps your phone connected from the moment you sign in."
+                    : "Opening at login keeps your phone connected from the moment you sign in. Without the menu bar icon, open Xync from Applications to get back here."),
+                       warn: loginError != nil)
             }
 
             Section {
@@ -119,8 +131,23 @@ struct SettingsPage: View {
                 Footer("Xync needs Local Network access so your phone can reach this Mac.")
             }
 
+            DesktopModeSection()
+
+            LicenseSection(license: model.license)
+
             Section("About") {
                 LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "–")
+                if Updater.enabled {
+                    Toggle("Check for updates automatically", isOn: $updater.automaticChecks)
+                    LabeledContent("Software Update") {
+                        Button("Check Now") { updater.checkForUpdates() }.disabled(!updater.canCheck)
+                    }
+                } else if case .sourceBuild = model.license.status {
+                    LabeledContent("Software Update") {
+                        Text("Built from source: to update, pull the latest source and build again.")
+                            .foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+                    }
+                }
                 if let w = s.identityWarning {
                     Label(w, systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor)
                 }
@@ -175,6 +202,17 @@ struct SettingsPage: View {
         }
     }
 
+    private func setNotificationTone(_ path: String) {
+        do {
+            try Tone.installNotificationTone(path)
+            notificationTone = path
+            toneError = nil
+            preview.play(path, for: Tone.notificationToneKey)
+        } catch {
+            toneError = "Couldn't use that tone: \(error.localizedDescription)"
+        }
+    }
+
     private func setLoginItem(_ on: Bool) {
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
@@ -186,8 +224,82 @@ struct SettingsPage: View {
     }
 }
 
+/// The trial or the license: buy, enter a key, or deactivate this Mac.
+private struct LicenseSection: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var license: LicenseManager
+    @State private var confirmDeactivate = false
+    @State private var deactivating = false
+    @State private var deactivateError: String?
+
+    var body: some View {
+        Section {
+            switch license.status {
+            case .trial(_, let days):
+                LabeledContent {
+                    Button("Enter Key…") { model.licenseSheet = "" }
+                    Button("Buy…") { model.openBuyPage() }
+                } label: {
+                    RowLabel(symbol: "clock.fill", color: .orange, title: "Free Trial", value: days == 1 ? "Last day" : "\(days) days left")
+                }
+            case .licensed(let l):
+                LabeledContent {
+                    if deactivating { ProgressView().controlSize(.small) }
+                    Button("Deactivate…") { confirmDeactivate = true }.disabled(deactivating)
+                } label: {
+                    RowLabel(symbol: "checkmark.seal.fill", color: .green, title: "Licensed", value: l.productName ?? (l.testMode ? "Test mode" : nil))
+                }
+            case .checkNeeded, .expired:
+                LabeledContent {
+                    Button("Enter Key…") { model.licenseSheet = "" }
+                } label: {
+                    RowLabel(symbol: "exclamationmark.triangle.fill", color: .red, title: license.status.lockedTitle)
+                }
+            case .sourceBuild:
+                RowLabel(symbol: "hammer.fill", color: .gray, title: "Built from Source", value: "Free")
+            }
+        } header: {
+            Text("License")
+        } footer: {
+            Footer(deactivateError ?? footer, warn: deactivateError != nil)
+        }
+        .confirmationDialog("Deactivate Xync on this Mac?", isPresented: $confirmDeactivate) {
+            Button("Deactivate", role: .destructive, action: deactivate)
+        } message: {
+            Text("This frees your license for another Mac. Xync stops connecting to your phone here until you enter a key again.")
+        }
+    }
+
+    private var footer: String {
+        switch license.status {
+        case .trial(let end, _):
+            return "Xync is free to try until \(end.formatted(date: .long, time: .omitted)). Then buy a license to keep using your phone with this Mac. The Android app is free."
+        case .licensed(let l):
+            let who = [l.customerName, l.customerEmail.map { "(\($0))" }].compactMap { $0 }.joined(separator: " ")
+            return (who.isEmpty ? "" : "Licensed to \(who). ") + "To move Xync to another Mac, deactivate it here first."
+        case .checkNeeded, .expired:
+            return license.status.lockedShort
+        case .sourceBuild:
+            return "You built Xync yourself, so it's free, with no trial and no key. It doesn't update itself: build the latest source to update. The copy from the website has a free trial, then a license, and updates itself."
+        }
+    }
+
+    private func deactivate() {
+        deactivating = true
+        deactivateError = nil
+        Task {
+            do {
+                try await license.deactivate()
+            } catch {
+                deactivateError = "Couldn't deactivate: \(error.localizedDescription)"
+            }
+            deactivating = false
+        }
+    }
+}
+
 /// Small System Settings icon + title (+ a grey value on the right of the title).
-private struct RowLabel: View {
+struct RowLabel: View {
     let symbol: String
     let color: Color
     let title: String
@@ -209,6 +321,8 @@ private struct TonePicker: View {
     let key: String
     /// Name of the "" choice.
     let standard: String
+    /// Name of a "same as the message tone" choice, if there is one.
+    var same: String? = nil
     var allowsNone = false
     let groups: [Tone.Group]
     @Binding var selection: String
@@ -218,10 +332,12 @@ private struct TonePicker: View {
         LabeledContent {
             HStack(spacing: 8) {
                 Picker(title, selection: $selection) {
+                    if let same { Text(same).tag(Tone.sameAsMessage) }
                     Text(standard).tag("")
                     if allowsNone { Text("None").tag(Tone.silent) }
                     // The chosen file is gone (e.g. after a macOS update): the standard tone plays instead.
-                    if !selection.isEmpty, selection != Tone.silent, !groups.contains(where: { $0.tones.contains { $0.id == selection } }) {
+                    if !selection.isEmpty, selection != Tone.silent, selection != Tone.sameAsMessage,
+                       !groups.contains(where: { $0.tones.contains { $0.id == selection } }) {
                         Text("Unavailable").tag(selection)
                     }
                     ForEach(groups) { g in
@@ -243,7 +359,7 @@ private struct TonePicker: View {
     }
 }
 
-private struct Footer: View {
+struct Footer: View {
     let text: String
     var warn = false
     init(_ text: String, warn: Bool = false) { self.text = text; self.warn = warn }

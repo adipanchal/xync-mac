@@ -197,6 +197,8 @@ final class PeerConnection {
             case .known: startPaired()
             case .pairing: startPairing()
             case .paused: phase = .held
+            case .unlicensed:
+                fail("unlicensed", "Xync's trial on this Mac has ended", reason: "no license (trial over)")
             case .reject:
                 fail("not_paired", "This phone is not paired with this Mac. Click \"Pair new phone\" on the Mac.",
                      reason: "unknown phone '\(h.name)' (not in pairing mode)")

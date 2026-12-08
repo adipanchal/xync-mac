@@ -13,6 +13,9 @@ struct PhoneStatus {
 extension AppModel {
     var phoneStatus: PhoneStatus {
         let s = state
+        if license.status.locked {
+            return PhoneStatus(color: .red, title: license.status.lockedTitle, detail: license.status.lockedShort)
+        }
         if s.versionMismatch != nil {
             return PhoneStatus(color: .red, title: "Update needed",
                                detail: "Xync on your phone and on this Mac are different versions. Update the older one.")

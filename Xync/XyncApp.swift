@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import XyncCore
 import SwiftUI
 
@@ -6,9 +7,23 @@ import SwiftUI
 struct XyncApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var model = AppModel.shared
+    @AppStorage(AppModel.menuBarKey) private var showInMenuBar = true
+
+    init() {
+        // macOS remembers a status item that was hidden (as it is during the setup wizard) and restores it
+        // hidden at the next launch, even when we insert it. Our own setting decides, so forget what macOS kept.
+        let d = UserDefaults.standard
+        if d.object(forKey: AppModel.menuBarKey) as? Bool ?? true {
+            for key in d.dictionaryRepresentation().keys where key.hasPrefix("NSStatusItem Visible") { d.removeObject(forKey: key) }
+        }
+    }
 
     var body: some Scene {
-        MenuBarExtra("Xync", image: "MenuBarIcon") {
+        // hidden until the setup wizard is done, and whenever it's switched off in Settings
+        MenuBarExtra("Xync", image: "MenuBarIcon", isInserted: Binding(
+            get: { showInMenuBar && !model.showSetup },
+            set: { if !model.showSetup { showInMenuBar = $0 } } // ⌘-dragged out of the menu bar
+        )) {
             MenuView()
                 .environmentObject(model)
         }
@@ -27,6 +42,8 @@ struct XyncApp: App {
 @MainActor
 final class AppModel: ObservableObject {
     static let shared = AppModel()
+    /// UserDefaults: the menu bar icon is on (Settings → General).
+    static let menuBarKey = "showMenuBarIcon"
     enum Section: String, CaseIterable, Identifiable {
         case home, messages, calls, contacts, photos, files, notifications, settings
         var id: String { rawValue }
@@ -35,7 +52,12 @@ final class AppModel: ObservableObject {
     @Published var section: Section = .home
     /// Set to a phone number to open Messages on that conversation (or a new message to it).
     @Published var composeTo: String?
+    /// The "Activate Xync" sheet, with this key typed in ("" = empty). nil: not shown.
+    @Published var licenseSheet: String?
     let server: XyncServer
+    /// The 14-day trial and the license key: syncing stops while it's locked (PROTOCOL.md §4.13).
+    let license = LicenseManager()
+    private var licenseWatch: AnyCancellable?
     let clipboard = ClipboardSync()
     private let presenter = SystemNotificationPresenter()
     lazy var notifications = NotificationsFeature(presenter: presenter)
@@ -53,14 +75,27 @@ final class AppModel: ObservableObject {
     @Published private(set) var phoneWallpaper: NSImage?
     /// No phone yet: the window shows the setup wizard instead of the pages. Read from the saved pairings
     /// at launch, so a paired Mac never flashes the wizard; the wizard itself ends it once a phone is in.
-    @Published var showSetup = (UserDefaults.standard.array(forKey: "pairedPhones") ?? []).isEmpty
+    @Published var showSetup = PairingStore().phones.isEmpty   // stored as JSON data, so read it the way the store does
     @Published private(set) var phoneScreen: CGSize?
+    let player = PlayerFeature()
+    /// What the phone is playing (§6.14); nil = nothing.
+    @Published private(set) var nowPlaying: NowPlaying?
+    /// `nowPlaying`'s artwork, decoded once per picture.
+    @Published private(set) var nowPlayingArt: NSImage?
+    let findPhone = FindPhoneFeature()
+    /// The phone was asked to ring (§6.15) and hasn't stopped yet, as far as the Mac knows.
+    @Published private(set) var phoneRinging = false
     private lazy var mirrorWindow = MirrorWindowController(feature: mirror)
     private let callPanel = CallPanelController()
     private let pairingPanel = PairingPanelController()
 
     init() {
+        #if DEBUG
+        // Testing aid: `Xync -XyncEphemeralIdentity YES` runs with a throwaway identity (no Keychain prompt)
+        server = UserDefaults.standard.bool(forKey: "XyncEphemeralIdentity") ? XyncServer(identity: IdentityStore(ephemeral: ())) : XyncServer()
+        #else
         server = XyncServer()
+        #endif
         server.onState = { [weak self] s in
             MainActor.assumeIsolated { self?.update(s) }
         }
@@ -99,7 +134,32 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+        server.register(player)
+        player.onChange = { [weak self] p in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if p?.artKey != self.nowPlaying?.artKey || (p?.artwork == nil) != (self.nowPlayingArt == nil) {
+                        self.nowPlayingArt = p?.artwork.flatMap { NSImage(data: $0) }
+                    }
+                    self.nowPlaying = p
+                }
+            }
+        }
+        server.register(findPhone)
+        findPhone.onChange = { [weak self] on in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.phoneRinging = on } }
+        }
         presenter.onReveal = { url in NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        server.setLocked(license.status.locked) // before start, so a locked Mac never syncs
+        licenseWatch = license.$status.dropFirst().removeDuplicates().sink { [weak self] status in
+            guard let self else { return }
+            let wasLocked = self.license.status.locked // still the old value in willSet
+            self.objectWillChange.send()
+            self.server.setLocked(status.locked)
+            if status.locked, !wasLocked { self.openMainWindow() } // the trial just ran out: say so
+        }
+        license.startTimer()
         server.start()
         #if DEBUG
         // Testing aid: `open Xync.app --args -XyncPairingMode YES` starts in pairing mode.
@@ -111,8 +171,10 @@ final class AppModel: ObservableObject {
     }
 
     private func update(_ s: XyncState) {
+        let hadPhones = !state.phones.isEmpty
         state = s
-        if s.phones.isEmpty, !showSetup { showSetup = true } // the last phone was removed
+        // the last phone was removed (not the empty list before the saved phones load at launch)
+        if hadPhones, s.phones.isEmpty, !showSetup { showSetup = true }
         pairingPanel.show(prompt: s.pairing, confirm: { [server] in server.confirmPairing() },
                           reject: { [server] in server.rejectPairing() })
         showCallPanel(s.call, error: s.callError)
@@ -123,14 +185,19 @@ final class AppModel: ObservableObject {
 
     /// Opens the "Xync" window without a SwiftUI environment (launch, URL hooks): SwiftUI lists
     /// every Window scene in the app's Window menu, so we trigger that item.
-    func openMainWindow(_ section: Section = .home) {
+    func openMainWindow(_ section: Section = .home, tries: Int = 20) {
         self.section = section
+        if let w = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" && $0.isVisible }) {
+            w.makeKeyAndOrderFront(nil); NSApp.activate(); return
+        }
         for top in NSApp.mainMenu?.items ?? [] {
             for item in top.submenu?.items ?? [] where item.title == "Xync" {
                 if let action = item.action { NSApp.sendAction(action, to: item.target, from: item); NSApp.activate(); return }
             }
         }
-        Log.write("main window menu item not found")
+        // No menu item: SwiftUI leaves it out while the menu bar icon is hidden (first setup, or switched
+        // off). Ask SwiftUI's openWindow from a tiny invisible window instead.
+        WindowOpener.open(id: "main")
     }
 
     #if DEBUG
@@ -168,16 +235,82 @@ final class AppModel: ObservableObject {
     }
 
     func openMirror() { mirrorWindow.open(phoneName: connectedPhone?.name ?? "Phone") }
+
+    /// The window with the "Activate Xync" sheet, `key` typed in.
+    func showLicenseSheet(key: String = "") {
+        openMainWindow(.settings)
+        licenseSheet = key
+    }
+
+    func openBuyPage() { NSWorkspace.shared.open(LicenseConfig.buyURL) }
+}
+
+/// Opens a SwiftUI window scene from outside any SwiftUI view: a 1-pt invisible panel whose view calls
+/// `openWindow`, then goes away.
+@MainActor
+private enum WindowOpener {
+    private static var panel: NSPanel?
+
+    static func open(id: String) {
+        guard panel == nil else { return }
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1), styleMask: [.borderless, .nonactivatingPanel],
+                        backing: .buffered, defer: false)
+        p.alphaValue = 0
+        p.ignoresMouseEvents = true
+        p.isReleasedWhenClosed = false
+        p.contentView = NSHostingView(rootView: Opener(id: id) {
+            DispatchQueue.main.async { panel?.close(); panel = nil }
+        })
+        panel = p
+        p.orderFrontRegardless()
+    }
+
+    private struct Opener: View {
+        @Environment(\.openWindow) private var openWindow
+        let id: String
+        let done: () -> Void
+        var body: some View {
+            Color.clear.frame(width: 1, height: 1).onAppear {
+                openWindow(id: id)
+                NSApp.activate()
+                done()
+            }
+        }
+    }
+}
+
+extension UserDefaults {
+    func bool(forKey key: String, default value: Bool) -> Bool { object(forKey: key) == nil ? value : bool(forKey: key) }
 }
 
 /// Handles xync://send?file=/path&file=/path (used by the Finder Share extension).
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        _ = MainActor.assumeIsolated { Updater.shared } // starts Sparkle's scheduled update checks
         // First run (no phone yet): show the window with the 3 setup steps instead of only a menu bar icon.
         // Ask the pairing store itself: the published state may not list the paired phones yet this early.
+        let locked = MainActor.assumeIsolated { AppModel.shared.license.status.locked }
+        // no menu bar icon: opening Xync by hand shows the window, or nothing would show at all
+        // (not when it starts at login)
+        let noIcon = !UserDefaults.standard.bool(forKey: AppModel.menuBarKey, default: true) && !Self.launchedAtLogin
         MainActor.assumeIsolated { AppModel.shared.server }.hasPairedPhones { paired in
-            if !paired { MainActor.assumeIsolated { AppModel.shared.openMainWindow() } }
+            // locked (trial over): the window says why the phone stopped connecting
+            if !paired || locked || noIcon { MainActor.assumeIsolated { AppModel.shared.openMainWindow() } }
         }
+    }
+
+    /// Xync keeps syncing with no window open, also when the menu bar icon is off (SwiftUI would quit).
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// Opening Xync again while it runs (Finder, Spotlight, Launchpad): the window, since there's no Dock icon.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        MainActor.assumeIsolated { AppModel.shared.openMainWindow(AppModel.shared.section) }
+        return false
+    }
+
+    private static var launchedAtLogin: Bool {
+        let e = NSAppleEventManager.shared().currentAppleEvent
+        return e?.eventID == kAEOpenApplication && e?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -240,6 +373,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         #endif
+        // xync://activate?key=… (the website's page after buying): the activate sheet with the key typed in
+        for url in urls where url.scheme == "xync" && url.host == "activate" {
+            let key = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "key" }?.value ?? ""
+            Log.write("activate link opened")
+            MainActor.assumeIsolated { AppModel.shared.showLicenseSheet(key: String(key.prefix(200))) }
+        }
         for url in urls where url.scheme == "xync" && url.host == "send" {
             let files = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
                 .filter { $0.name == "file" }.compactMap(\.value).map { URL(fileURLWithPath: $0) } ?? []

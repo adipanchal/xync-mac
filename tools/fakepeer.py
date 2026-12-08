@@ -870,6 +870,9 @@ class Peer:
             await self.files.on_session_start()
             if self.role == "mac" and self.args.wallpaper:
                 await self._mac_wallpaper(s)
+            if self.role == "phone" and self.args.player:
+                self._player_sent_art = None
+                await self._player_send(s)
         elif t == "notif.posted":
             self.notifications[msg["key"]] = msg
         elif t == "notif.removed":
@@ -911,6 +914,8 @@ class Peer:
                 await self._media(s, msg)
             elif t == "wallpaper.get":
                 await self._wallpaper(s, msg)
+            elif t == "player.control" and self.args.player:
+                await self._player_control(s, msg)
             elif t == "mirror.start":
                 if self.args.mirror_file:
                     w, _, h = self.args.mirror_size.partition("x")
@@ -1092,6 +1097,45 @@ class Peer:
             out.append((item, f, album))
         out.sort(key=lambda x: (x[0]["taken"], int(x[0]["mediaId"][1:])), reverse=True)
         return out
+
+    # ---- now playing (§6.14): --player [ART.jpg] plays the player.state fixture; player.control changes it
+    def _player_state(self) -> dict:
+        if not hasattr(self, "_player"):
+            f = self._fixture("player.state")
+            self._player = {k: v for k, v in f.items() if k not in ("type", "id", "ts", "payloadSize")}
+            self._player_at = time.monotonic()
+        return self._player
+
+    async def _player_send(self, s):
+        st = self._player_state()
+        if st.get("playing"):  # count the position forward like the Mac does
+            st["positionMs"] = min(st.get("durationMs", 1 << 60), st["positionMs"] + int((time.monotonic() - self._player_at) * 1000))
+        self._player_at = time.monotonic()
+        art = b""
+        if self.args.player != "-" and st.get("artKey") and getattr(self, "_player_sent_art", None) != st["artKey"]:
+            art = Path(self.args.player).read_bytes()
+            self._player_sent_art = st["artKey"]
+        await s.send(bp.make_msg("player.state", **st, payloadSize=len(art)), art)
+
+    async def _player_control(self, s, msg: dict):
+        st = self._player_state()
+        a = msg["action"]
+        if st.get("playing"):
+            st["positionMs"] = min(st.get("durationMs", 1 << 60), st["positionMs"] + int((time.monotonic() - self._player_at) * 1000))
+        self._player_at = time.monotonic()
+        if a in ("play", "pause"):
+            st["playing"] = a == "play"
+            st["actions"] = ["pause" if st["playing"] else "play", "next", "previous", "seek"]
+        elif a in ("next", "previous"):
+            n = getattr(self, "_player_track", 0) + (1 if a == "next" else -1)
+            self._player_track = n
+            st.update(title=f"Track {n % 10 + 1}", positionMs=0, artKey=f"art{n % 3}")
+        elif a == "seek":
+            st["positionMs"] = msg.get("positionMs", 0)
+        elif a == "volume":
+            st["volume"] = msg.get("volume", 0)
+        await asyncio.sleep(0.1)
+        await self._player_send(s)
 
     # ---- wallpaper (§6.13): --wallpaper FILE.jpg serves that JPEG (its size given by --wallpaper-size), else permission_denied
     async def _wallpaper(self, s, msg: dict):
@@ -1369,6 +1413,7 @@ def parse_args(argv=None):
     ap.add_argument("--ack", choices=["ok", "fail", "none"], default="ok", help="how to answer actions")
     ap.add_argument("--fs-volume", action="append", metavar="ID=DIR", help="(phone) an extra volume (SD card) for fs.*")
     ap.add_argument("--wallpaper", help="(phone) answer wallpaper.get (§6.13) with this JPEG (else permission_denied); (mac) send it as wallpaper.mac")
+    ap.add_argument("--player", metavar="ART.jpg", help="(phone) send player.state (§6.14) from its fixture with this artwork ('-' = none) and obey player.control")
     ap.add_argument("--wallpaper-size", default="369x800", help="WxH of the --wallpaper JPEG")
     ap.add_argument("--media-dir", help="(phone) answer media.* (§6.12) from the files in this folder (sub-folders = albums; files ≤ 200 KB double as thumbnails)")
     ap.add_argument("--fs-root", help="(phone) answer fs.list / fs.pull with this folder as the \"primary\" volume (else fs.list answers fixtures)")

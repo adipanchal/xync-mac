@@ -43,5 +43,13 @@
 	<string>Xync finds and talks to your phone on the local network.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>When your desktop picture comes from Photos, Xync shows it on your phone.</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/adipanchal/xync-mac/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>PmbLS9B9lZJX51DrB750eO5ZerTUXx/4gjtKoaaRgYo=</string>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
 </dict>
 </plist>

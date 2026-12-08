@@ -1223,6 +1223,79 @@ public struct WallpaperMac: XyncMessage {
     }
 }
 
+// MARK: - Now playing (§6.14)
+
+public struct PlayerState: XyncMessage {
+    public static let type = "player.state"
+    public var id: String
+    public var ts: Int64
+    public var active: Bool
+    public var app: String?
+    public var appName: String?
+    public var title: String?
+    public var artist: String?
+    public var album: String?
+    public var playing: Bool?
+    public var positionMs: Int64?
+    public var durationMs: Int64?
+    public var speed: Double?
+    public var actions: [String]?
+    public var volume: Int?
+    public var artKey: String?
+    public var payloadSize: Int
+
+    public init(active: Bool, app: String? = nil, appName: String? = nil, title: String? = nil, artist: String? = nil, album: String? = nil,
+                playing: Bool? = nil, positionMs: Int64? = nil, durationMs: Int64? = nil, speed: Double? = nil, actions: [String]? = nil,
+                volume: Int? = nil, artKey: String? = nil, payloadSize: Int = 0, id: String = newId(), ts: Int64 = nowMs()) {
+        self.active = active
+        self.app = app
+        self.appName = appName
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.playing = playing
+        self.positionMs = positionMs
+        self.durationMs = durationMs
+        self.speed = speed
+        self.actions = actions
+        self.volume = volume
+        self.artKey = artKey
+        self.payloadSize = payloadSize
+        self.id = id
+        self.ts = ts
+    }
+}
+
+public struct PlayerControl: XyncMessage {
+    public static let type = "player.control"
+    public var id: String
+    public var ts: Int64
+    public var action: String
+    public var positionMs: Int64?
+    public var volume: Int?
+
+    public init(action: String, positionMs: Int64? = nil, volume: Int? = nil, id: String = newId(), ts: Int64 = nowMs()) {
+        self.action = action
+        self.positionMs = positionMs
+        self.volume = volume
+        self.id = id
+        self.ts = ts
+    }
+}
+
+public struct PhoneRing: XyncMessage {
+    public static let type = "phone.ring"
+    public var id: String
+    public var ts: Int64
+    public var on: Bool
+
+    public init(on: Bool, id: String = newId(), ts: Int64 = nowMs()) {
+        self.on = on
+        self.id = id
+        self.ts = ts
+    }
+}
+
 public struct CallState: XyncMessage {
     public static let type = "call.state"
     public var id: String
@@ -1500,6 +1573,9 @@ public let allMessageTypes: [any XyncMessage.Type] = [
     WallpaperChanged.self,
     Wallpaper.self,
     WallpaperMac.self,
+    PlayerState.self,
+    PlayerControl.self,
+    PhoneRing.self,
     DndState.self,
     DndSet.self,
     MirrorStart.self,

@@ -118,6 +118,8 @@ struct PhotosPage: View {
     /// The date the grid is scrolled to (nil at the top).
     @State private var scrolledTo: String?
     @StateObject private var zoom = ZoomControl()
+    /// The album grid is showing (Albums in the bar), instead of photos.
+    @State private var showingAlbums = false
 
     private var photos: PhotosFeature { model.photos }
 
@@ -127,20 +129,28 @@ struct PhotosPage: View {
         ZStack {
             // edge to edge, under the toolbar and the albums, like Photos
             GeometryReader { g in
-                PhotoGrid(items: l.items, columns: columns, lib: lib, photos: photos, selection: $selection, reveal: reveal,
-                          topInset: g.safeAreaInsets.top + AlbumBar.height,
-                          open: { reveal = nil; viewing = $0 }, scrolledTo: { scrolledTo = $0 }, actions: actions)
-                    .ignoresSafeArea(.container, edges: .top)
-                    .mask { HeaderFade() }
-            }
-            .overlay { overlay(l) }
-            .overlay(alignment: .top) {
-                AlbumBar(lib: lib, filter: l.filter, albums: l.albums) { f in
-                    selection = []
-                    photos.show(f)
+                if showingAlbums {
+                    // edge to edge and fading under the title and the bar, like the photos
+                    AlbumsGrid(lib: lib, albums: l.albums, topInset: g.safeAreaInsets.top + AlbumBar.height,
+                               openVideos: { openFilter(PhotosFilter(kind: "video")) },
+                               open: { openFilter(PhotosFilter(albumId: $0.albumId)) })
+                        .ignoresSafeArea(.container, edges: .top)
+                        .mask { HeaderFade() }
+                } else {
+                    PhotoGrid(items: l.items, columns: columns, lib: lib, photos: photos, selection: $selection, reveal: reveal,
+                              topInset: g.safeAreaInsets.top + AlbumBar.height,
+                              open: { reveal = nil; viewing = $0 }, scrolledTo: { scrolledTo = $0 }, actions: actions)
+                        .ignoresSafeArea(.container, edges: .top)
+                        .mask { HeaderFade() }
                 }
             }
-            .overlay(alignment: .bottom) { if open == nil { floatingBar(l) } }
+            .overlay { if !showingAlbums { overlay(l) } }
+            .overlay(alignment: .top) {
+                AlbumBar(filter: l.filter, showingAlbums: showingAlbums,
+                         select: { f in selection = []; showingAlbums = false; photos.show(f) },
+                         albums: { selection = []; showingAlbums = true })
+            }
+            .overlay(alignment: .bottom) { if open == nil && !showingAlbums { floatingBar(l) } }
             .accessibilityHidden(open != nil)
             if let open {
                 PhotoViewer(items: l.items, index: open, lib: lib, photos: photos, actions: actions, zoom: zoom, showInfo: $showInfo,
@@ -150,9 +160,10 @@ struct PhotosPage: View {
         }
         .animation(.easeOut(duration: 0.18), value: open == nil)
         .animation(.snappy(duration: 0.2), value: selection.isEmpty)
-        .navigationTitle(open.map { day(l.items[$0]) } ?? title(l))
+        .navigationTitle(open.map { day(l.items[$0]) } ?? (showingAlbums ? "Albums" : title(l)))
         .transparentToolbar()
-        .navigationSubtitle(open.map { "\(time(l.items[$0])) · \(($0 + 1).formatted()) of \(l.total.formatted())" } ?? subtitle(l))
+        .navigationSubtitle(open.map { "\(time(l.items[$0])) · \(($0 + 1).formatted()) of \(l.total.formatted())" }
+                            ?? (showingAlbums ? (l.albums.count == 1 ? "1 album" : "\(l.albums.count) albums") : subtitle(l)))
         .toolbar {
             if let open { viewerToolbar(l.items[open]) } else { gridToolbar(l) }
         }
@@ -168,17 +179,31 @@ struct PhotosPage: View {
 
     private func closeViewer() { reveal = viewing; viewing = nil }
 
+    private func openFilter(_ f: PhotosFilter) {
+        selection = []
+        showingAlbums = false
+        photos.show(f)
+    }
+
     // MARK: toolbar
 
     @ToolbarContentBuilder private func gridToolbar(_ l: PhotosLibrary) -> some ToolbarContent {
-        ToolbarItem {
-            HStack(spacing: 0) {
-                zoomButton("minus", "Smaller photos, more in each row", disabled: columns >= Self.columnRange.upperBound) { columns += 1 }
-                Divider().frame(height: 18)
-                zoomButton("plus", "Bigger photos, fewer in each row", disabled: columns <= Self.columnRange.lowerBound) { columns -= 1 }
+        if (l.filter.albumId != nil || l.filter.kind == "video") && !showingAlbums {
+            ToolbarItem(placement: .navigation) {
+                Button { selection = []; showingAlbums = true } label: { Label("Albums", systemImage: "chevron.left") }
+                    .help("Back to all albums")
             }
         }
-        if #available(macOS 26.0, *) { ToolbarSpacer(.fixed) } // its own glass capsule, apart from the other buttons
+        if !showingAlbums {
+            ToolbarItem {
+                HStack(spacing: 0) {
+                    zoomButton("minus", "Smaller photos, more in each row", disabled: columns >= Self.columnRange.upperBound) { columns += 1 }
+                    Divider().frame(height: 18)
+                    zoomButton("plus", "Bigger photos, fewer in each row", disabled: columns <= Self.columnRange.lowerBound) { columns -= 1 }
+                }
+            }
+            if #available(macOS 26.0, *) { ToolbarSpacer(.fixed) } // its own glass capsule, apart from the other buttons
+        }
         ToolbarItem {
             Button { lib.clearMissing(); photos.refresh() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                 .help("Reload from the phone").disabled(l.loading)
@@ -226,7 +251,7 @@ struct PhotosPage: View {
     private func title(_ l: PhotosLibrary) -> String {
         if l.filter.kind == "video" { return "Videos" }
         if let a = l.filter.albumId { return l.albums.first { $0.albumId == a }?.name ?? "Photos" }
-        return "Photos"
+        return "Recents"
     }
 
     private func subtitle(_ l: PhotosLibrary) -> String {
@@ -392,6 +417,80 @@ struct PhotoActions {
 
 /// Photos melt into the page around the album buttons and are gone behind the title, like rows under the search field in
 /// Messages. (macOS 26 does this by itself for SwiftUI lists only, not for the AppKit grid.) Starts under the toolbar.
+/// Every album as a cover with its name and count, like Albums in Photos. Clicking one opens it.
+private struct AlbumsGrid: View {
+    @ObservedObject var lib: PhotosModel
+    let albums: [MediaAlbum]
+    let topInset: CGFloat
+    let openVideos: () -> Void
+    let open: (MediaAlbum) -> Void
+
+    var body: some View {
+        ScrollView {
+            if albums.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "rectangle.stack").font(.system(size: 34)).foregroundStyle(.secondary)
+                    Text("No Albums").font(.headline)
+                }
+                .frame(maxWidth: .infinity).padding(.top, 120)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 160, maximum: 240), spacing: 18, alignment: .top)], spacing: 22) {
+                    AlbumCard(lib: lib, name: "Videos", count: nil, coverId: nil, symbol: "video", action: openVideos)
+                    ForEach(albums, id: \.albumId) { a in
+                        AlbumCard(lib: lib, name: a.name, count: a.count, coverId: a.coverId) { open(a) }
+                    }
+                }
+                .padding(.horizontal, 20).padding(.top, topInset + 8).padding(.bottom, 24)
+            }
+        }
+        .onAppear { requestCovers() }
+        .onChange(of: albums.map(\.coverId)) { _, _ in requestCovers() }
+    }
+
+    private func requestCovers() {
+        AppModel.shared.photos.requestThumbs(albums.map(\.coverId).filter { lib.covers[$0] == nil })
+    }
+}
+
+private struct AlbumCard: View {
+    @ObservedObject var lib: PhotosModel
+    let name: String
+    let count: Int?
+    let coverId: String?
+    var symbol = "photo.on.rectangle"
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                Color.primary.opacity(0.08)
+                    .aspectRatio(1, contentMode: .fit)
+                    .overlay {
+                        if let coverId, let img = lib.covers[coverId] {
+                            Image(nsImage: img).resizable().scaledToFill()
+                        } else {
+                            Image(systemName: symbol).font(.system(size: 30)).foregroundStyle(.secondary)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+                    .brightness(hover ? 0.04 : 0)
+                    .shadow(color: .black.opacity(hover ? 0.25 : 0.12), radius: hover ? 10 : 4, y: hover ? 5 : 2)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    Text(count.map { $0.formatted() } ?? "All videos").font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).focusEffectDisabled()
+        .onHover { hover = $0 }
+        .animation(.easeOut(duration: 0.15), value: hover)
+        .help(count.map { "\(name): \($0.formatted()) items" } ?? name)
+    }
+}
+
 private struct HeaderFade: View {
     var body: some View {
         VStack(spacing: 0) {
@@ -406,44 +505,29 @@ private struct HeaderFade: View {
 
 private struct AlbumBar: View {
     static let height: CGFloat = 46
-    @ObservedObject var lib: PhotosModel
     let filter: PhotosFilter
-    let albums: [MediaAlbum]
+    let showingAlbums: Bool
     let select: (PhotosFilter) -> Void
+    let albums: () -> Void
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 7) {
-                chip("All Photos", count: nil, on: filter == PhotosFilter()) { select(PhotosFilter()) }
-                chip("Videos", count: nil, on: filter.kind == "video") { select(PhotosFilter(kind: "video")) }
-                ForEach(albums, id: \.albumId) { a in
-                    chip(a.name, cover: a.coverId, count: a.count, on: filter.albumId == a.albumId) { select(PhotosFilter(albumId: a.albumId)) }
-                }
-            }
-            .padding(.horizontal, 14)
-            .frame(height: Self.height)
+        HStack(spacing: 7) {
+            chip("Recents", count: nil, on: !showingAlbums && filter == PhotosFilter()) { select(PhotosFilter()) }
+            chip("Albums", count: nil, on: showingAlbums || filter != PhotosFilter(), action: albums)
+            Spacer(minLength: 0)
         }
+        .padding(.horizontal, 14)
         .frame(height: Self.height)
-        .onChange(of: albums.map(\.coverId)) { _, ids in AppModel.shared.photos.requestThumbs(ids.filter { lib.covers[$0] == nil }) }
-        .onAppear { AppModel.shared.photos.requestThumbs(albums.map(\.coverId).filter { lib.covers[$0] == nil }) }
     }
 
     /// Selected = the opposite of the page (white in dark mode), so it reads on any photo.
-    private func chip(_ title: String, cover: String? = nil, count: Int?, on: Bool, action: @escaping () -> Void) -> some View {
+    private func chip(_ title: String, count: Int?, on: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 7) {
-                if let cover {
-                    Group {
-                        if let img = lib.covers[cover] { Image(nsImage: img).resizable().scaledToFill() } else { Image(systemName: "folder").font(.caption) }
-                    }
-                    .frame(width: 22, height: 22).clipShape(Circle())
-                }
-                Text(title).fontWeight(.medium).lineLimit(1)
-            }
+            Text(title).fontWeight(.medium).lineLimit(1)
             .font(.system(size: 13))
-            .foregroundStyle(on ? Color(nsColor: .windowBackgroundColor) : .primary)
-            .padding(.leading, cover == nil ? 13 : 4).padding(.trailing, 13).frame(height: 30)
-            .background { if on { Capsule().fill(Color.primary.opacity(0.92)) } }
+            .foregroundStyle(on ? Color.white : .primary)
+            .padding(.horizontal, 13).frame(height: 30)
+            .background { if on { Capsule().fill(Color.accentColor) } }   // selected: the accent blue, in light and dark
             .contentShape(Capsule())
             .modifier(ChipGlass(on: on))
         }

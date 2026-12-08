@@ -342,6 +342,10 @@ public final class SystemNotificationPresenter: NSObject, NotificationPresenter,
     public var onReveal: ((URL) -> Void)?
     /// Defaults key: file name in ~/Library/Sounds for messages. Not set = the standard sound, "" = no sound.
     public static let messageSoundKey = "messageSoundFile"
+    /// Defaults key: the same for every other notification. Not set = the message sound,
+    /// `standardSound` = the standard sound, "" = no sound.
+    public static let otherSoundKey = "notificationSoundFile"
+    public static let standardSound = "standard"
     private let center = UNUserNotificationCenter.current()
     private let iconDir = FileManager.default.temporaryDirectory.appendingPathComponent("xync-icons", isDirectory: true)
 
@@ -371,7 +375,7 @@ public final class SystemNotificationPresenter: NSObject, NotificationPresenter,
         c.body = body
         c.threadIdentifier = thread
         c.categoryIdentifier = canReply ? "phone.reply" : "phone"
-        c.sound = quiet ? nil : isMessage ? Self.messageSound : .default
+        c.sound = quiet ? nil : isMessage ? Self.messageSound : Self.otherSound
         c.interruptionLevel = quiet ? .passive : .active
         if let iconPng {
             // the system moves the file into its store, so write a fresh copy each time
@@ -387,6 +391,16 @@ public final class SystemNotificationPresenter: NSObject, NotificationPresenter,
 
     private static var messageSound: UNNotificationSound? {
         guard let file = UserDefaults.standard.string(forKey: messageSoundKey) else { return .default }
+        return sound(file)
+    }
+
+    private static var otherSound: UNNotificationSound? {
+        guard let file = UserDefaults.standard.string(forKey: otherSoundKey) else { return messageSound }
+        return file == standardSound ? .default : sound(file)
+    }
+
+    /// "" = none; a file gone missing falls back to the standard sound.
+    private static func sound(_ file: String) -> UNNotificationSound? {
         if file.isEmpty { return nil }
         let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Sounds/\(file)")
         return FileManager.default.fileExists(atPath: url.path) ? UNNotificationSound(named: UNNotificationSoundName(file)) : .default

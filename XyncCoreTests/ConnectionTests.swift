@@ -145,4 +145,52 @@ final class ConnectionInteropTests: XCTestCase {
         server.confirmPairing()
         waitUntil(8, "connected after removal") { state.phones.first?.connected == true }
     }
+
+    /// No trial and no license (§4.13): the open session ends with `unlicensed`, retries are turned away,
+    /// pairing mode doesn't start, and once unlocked the phone comes back by itself.
+    func testLockedWithoutLicense() throws {
+        let python = ProtocolTests.root.appendingPathComponent("tools/.venv/bin/python")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: python.path), "needs tools/.venv")
+        let suite = "xync-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let stateDir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { try? FileManager.default.removeItem(at: stateDir) }
+
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        var state = XyncState()
+        server.onState = { state = $0 }
+        server.start()
+        defer { server.stop() }
+        waitUntil(5, "listening") { state.listening }
+
+        let p = Process(), o = Pipe()
+        p.executableURL = python
+        p.currentDirectoryURL = ProtocolTests.root
+        p.arguments = ["tools/fakepeer.py", "--as", "phone", "--auto-confirm", "--no-beacon", "--no-bonjour",
+                       "--connect", "127.0.0.1:\(state.port!)", "--state", stateDir.path, "--name", "Fake Phone"]
+        p.standardOutput = o; p.standardError = o
+        o.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let s = String(decoding: h.availableData, as: UTF8.self)
+            self?.outLock.withLock { self?.output += s }
+        }
+        server.startPairingMode()
+        try p.run()
+        defer { p.terminate() }
+        waitUntil(8, "pairing prompt") { state.pairing != nil }
+        server.confirmPairing()
+        waitUntil(8, "connected") { state.phones.first?.connected == true }
+
+        server.setLocked(true)
+        waitUntil(5, "closed") { state.phones.first?.connected == false }
+        waitUntil(10, "retries turned away") { out.components(separatedBy: "peer error: unlicensed").count >= 3 }
+        XCTAssertEqual(state.phones.count, 1, "stays paired")
+        XCTAssertEqual(state.phones.first?.connected, false)
+        server.startPairingMode()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertNil(state.pairingModeUntil, "no pairing while locked")
+
+        server.setLocked(false)
+        waitUntil(35, "back by itself") { state.phones.first?.connected == true }
+    }
 }

@@ -18,7 +18,23 @@ struct MainWindow: View {
     }
 
     var body: some View {
-        if model.showSetup {
+        content
+            .sheet(isPresented: Binding(get: { model.licenseSheet != nil }, set: { if !$0 { model.licenseSheet = nil } })) {
+                LicenseSheet(license: model.license, key: model.licenseSheet ?? "")
+                    .environmentObject(model)
+            }
+    }
+
+    @ViewBuilder private var content: some View {
+        if model.license.status.locked {
+            TrialEndedView(license: model.license)
+                .frame(minWidth: 760, minHeight: 500)
+                .onAppear {
+                    NSApp.setActivationPolicy(.regular)
+                    DispatchQueue.main.async { NSApp.activate() }
+                }
+                .onDisappear { NSApp.setActivationPolicy(.accessory) }
+        } else if model.showSetup {
             SetupWizard()
                 .frame(minWidth: 760, minHeight: 560)
                 .onAppear {

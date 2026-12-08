@@ -10,6 +10,9 @@ struct HomePage: View {
     /// With the sidebar hidden, the window buttons sit over this page, so it starts below them.
     var sidebarShown = true
     @State private var dropping = false
+    @State private var editing = false
+    @AppStorage(HomeLayout.orderKey) private var order = ""
+    @AppStorage(HomeLayout.hiddenKey) private var hidden = ""
 
     var body: some View {
         let s = model.state
@@ -19,9 +22,11 @@ struct HomePage: View {
                 PhoneHeader()
                 if paired {
                     if let call = s.call { CallStrip(call: call) }
-                    StatRow()
-                    CardPair { MessagesSection() } trailing: { CallsSection() }
-                    CardPair { ClipboardSection() } trailing: { FilesSection() }
+                    sections
+                    Button("Edit Home…") { editing = true }
+                        .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.regular)
+                        .frame(maxWidth: .infinity).padding(.top, 4)
+                        .help("Choose and order what Home shows")
                 } else {
                     SetupCard()
                 }
@@ -45,9 +50,45 @@ struct HomePage: View {
             }
             return true
         }
+        .sheet(isPresented: $editing) { HomeEditor() }
         .onAppear(perform: loadContacts)
         .onChange(of: model.connectedPhone?.id) { _, _ in loadContacts() }
         .hiddenWindowTitle("Home")
+    }
+
+    /// The chosen sections in the chosen order: the numbers across the page, the others two by two.
+    @ViewBuilder private var sections: some View {
+        let shown = HomeLayout.visible(order: order, hidden: hidden)
+        let rows = HomeLayout.rows(shown)
+        ForEach(rows, id: \.self) { row in
+            if row.count == 2 {
+                CardPair { section(row[0]) } trailing: { section(row[1]) }
+            } else {
+                section(row[0])
+            }
+        }
+        if shown.isEmpty {
+            EmptyNote(symbol: "square.grid.2x2", title: "Nothing on Home", detail: "Choose what to show with Edit Home.")
+                .padding(.vertical, 20).frame(maxWidth: .infinity).cardSurface()
+        }
+    }
+
+    @ViewBuilder private func section(_ s: HomeLayout.Section) -> some View {
+        Group {
+            switch s {
+            case .stats: StatRow()
+            case .messages: MessagesSection()
+            case .calls: CallsSection()
+            case .nowPlaying: NowPlayingSection()
+            case .notifications: NotificationsSection()
+            case .clipboard: ClipboardSection()
+            case .files: FilesSection()
+            }
+        }
+        .contextMenu {
+            Button("Hide \(s.title)") { hidden = HomeLayout.setHidden(s, true, in: hidden) }
+            Button("Edit Home…") { editing = true }
+        }
     }
 
     /// The rows show contact photos, which need the contacts.
@@ -110,7 +151,7 @@ struct SectionHeader: View {
 }
 
 /// A title above a soft, borderless group of rows.
-private struct HomeSection<Content: View>: View {
+struct HomeSection<Content: View>: View {
     let title: String
     var action: (() -> Void)? = nil
     @ViewBuilder var content: Content
@@ -161,7 +202,6 @@ private struct DropHint: View {
 
 private struct PhoneHeader: View {
     @EnvironmentObject var model: AppModel
-    @State private var remove: XyncState.Phone?
 
     var body: some View {
         let welcome = model.state.phones.isEmpty
@@ -178,6 +218,13 @@ private struct PhoneHeader: View {
                         HStack(spacing: 6) {
                             Circle().fill(status.color).frame(width: 8, height: 8)
                             Text(phone == nil ? status.title : "Connected").help(phone?.address ?? "")
+                            // the rare action, quietly next to the state it changes (paused: the blue button connects;
+                            // removing the phone lives in Settings, away from the everyday buttons)
+                            if let main = model.mainPhone, !main.paused, !model.license.status.locked {
+                                Text("·")
+                                InlineLink(title: "Disconnect") { model.server.disconnect(deviceId: main.deviceId) }
+                                    .help("Stops the connection but keeps the phone paired")
+                            }
                         }
                         if phone == nil, let d = status.detail { Text(d) }
                     }
@@ -196,21 +243,35 @@ private struct PhoneHeader: View {
                         Button { model.chooseFilesToSend() } label: { Label("Send Files", systemImage: "paperplane.fill").padding(.horizontal, 4) }
                             .headerButton(prominent: false)
                             .help("Choose files to send to your phone")
-                        if let main = model.mainPhone {
-                            Menu {
-                                DisconnectButton(phone: main)
-                                Button("Remove…", role: .destructive) { remove = main }
-                            } label: { Image(systemName: "ellipsis").frame(height: 16) }
-                            .menuStyle(.button).menuIndicator(.hidden).headerButton(prominent: false).fixedSize()
-                            .help("Disconnect or remove this phone").accessibilityLabel("More")
+                        Button { model.findPhone.toggle() } label: {
+                            Label(model.phoneRinging ? "Stop Ringing" : "Find Phone",
+                                  systemImage: model.phoneRinging ? "speaker.slash.fill" : "bell.and.waves.left.and.right.fill").padding(.horizontal, 4)
                         }
+                        .headerButton(prominent: false)
+                        .disabled(phone == nil && !model.phoneRinging).help("Make your phone ring loudly, even in silent mode")
                     }
                     .padding(.top, 14)
-                    .removePhoneDialog($remove, model: model)
                 }
             }
             Spacer(minLength: 0)
         }
+    }
+}
+
+/// A text button that sits in a sentence: link colour, underlined under the pointer, no focus ring.
+private struct InlineLink: View {
+    let title: String
+    let action: () -> Void
+    @State private var hover = false
+    var body: some View {
+        Button(action: action) { Text(title).underline(hover) }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color(nsColor: .linkColor))
+            .focusEffectDisabled()
+            .onHover { inside in
+                hover = inside
+                if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() }
+            }
     }
 }
 
@@ -450,6 +511,222 @@ private struct CallStrip: View {
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.green.opacity(0.16)))
+    }
+}
+
+// MARK: - Choosing what Home shows
+
+/// What Home shows and in which order, kept in UserDefaults. Sections added in later versions appear, switched on, at the end.
+enum HomeLayout {
+    enum Section: String, CaseIterable, Identifiable {
+        case stats, nowPlaying, messages, calls, notifications, clipboard, files
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .stats: "Today"
+            case .messages: "Messages"
+            case .calls: "Calls"
+            case .nowPlaying: "Now Playing"
+            case .notifications: "Notifications"
+            case .clipboard: "Clipboard"
+            case .files: "Files"
+            }
+        }
+        var detail: String {
+            switch self {
+            case .stats: "Battery, unread texts, missed calls, notifications"
+            case .messages: "Latest conversations"
+            case .calls: "Recent calls"
+            case .nowPlaying: "Control music and videos on your phone"
+            case .notifications: "What's on your phone right now"
+            case .clipboard: "Recently copied text"
+            case .files: "Transfers and received files"
+            }
+        }
+        var symbol: String {
+            switch self {
+            case .stats: "gauge.with.dots.needle.33percent"
+            case .messages: "message.fill"
+            case .calls: "phone.fill"
+            case .nowPlaying: "play.fill"
+            case .notifications: "bell.badge.fill"
+            case .clipboard: "doc.on.clipboard.fill"
+            case .files: "folder.fill"
+            }
+        }
+        var color: Color {
+            switch self {
+            case .stats: .green
+            case .messages: .blue
+            case .calls: .green
+            case .nowPlaying: .pink
+            case .notifications: .red
+            case .clipboard: .orange
+            case .files: .cyan
+            }
+        }
+        /// Takes the whole width of the page.
+        var wide: Bool { self == .stats }
+    }
+
+    static let orderKey = "homeOrder"
+    static let hiddenKey = "homeHidden"
+    static let standard: [Section] = [.stats, .nowPlaying, .messages, .calls, .notifications, .clipboard, .files]
+
+    static func order(_ stored: String) -> [Section] {
+        var order = stored.split(separator: ",").compactMap { Section(rawValue: String($0)) }
+        // a section added in an update goes where it is in the standard order, after its neighbour there
+        for (i, s) in standard.enumerated() where !order.contains(s) {
+            let after = standard[..<i].last { order.contains($0) }
+            order.insert(s, at: after.flatMap { order.firstIndex(of: $0) }.map { $0 + 1 } ?? 0)
+        }
+        return order
+    }
+
+    static func hidden(_ stored: String) -> Set<Section> { Set(stored.split(separator: ",").compactMap { Section(rawValue: String($0)) }) }
+
+    static func visible(order: String, hidden: String) -> [Section] {
+        let off = Self.hidden(hidden)
+        return Self.order(order).filter { !off.contains($0) }
+    }
+
+    static func setHidden(_ s: Section, _ on: Bool, in stored: String) -> String {
+        var off = hidden(stored)
+        if on { off.insert(s) } else { off.remove(s) }
+        return standard.filter(off.contains).map(\.rawValue).joined(separator: ",")
+    }
+
+    static func encode(_ order: [Section]) -> String { order.map(\.rawValue).joined(separator: ",") }
+
+    /// Wide sections on their own row; the others in pairs, a last one alone across the page.
+    static func rows(_ shown: [Section]) -> [[Section]] {
+        var rows: [[Section]] = [], pending: [Section] = []
+        for s in shown {
+            if s.wide {
+                if !pending.isEmpty { rows.append(pending); pending = [] }
+                rows.append([s])
+            } else {
+                pending.append(s)
+                if pending.count == 2 { rows.append(pending); pending = [] }
+            }
+        }
+        if !pending.isEmpty { rows.append(pending) }
+        return rows
+    }
+}
+
+/// The sheet behind "Edit Home…": a switch per section, drag to reorder (like Safari's start page options).
+private struct HomeEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage(HomeLayout.orderKey) private var order = ""
+    @AppStorage(HomeLayout.hiddenKey) private var hidden = ""
+
+    var body: some View {
+        let sections = HomeLayout.order(order)
+        let off = HomeLayout.hidden(hidden)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Edit Home").font(.headline)
+                Text("Choose what Home shows. Drag to change the order.").font(.callout).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 10)
+            List {
+                ForEach(sections) { s in
+                    HStack(spacing: 10) {
+                        Image(systemName: "line.3.horizontal").foregroundStyle(.tertiary).help("Drag to move")
+                        IconTile(symbol: s.symbol, color: s.color, size: 24)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(s.title)
+                            Text(s.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                        Toggle(s.title, isOn: Binding(get: { !off.contains(s) }, set: { hidden = HomeLayout.setHidden(s, !$0, in: hidden) }))
+                            .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    }
+                    .padding(.vertical, 4)
+                }
+                .onMove { from, to in
+                    var o = sections
+                    o.move(fromOffsets: from, toOffset: to)
+                    order = HomeLayout.encode(o)
+                }
+            }
+            .listStyle(.inset(alternatesRowBackgrounds: false))
+            .scrollDisabled(true)
+            .frame(height: CGFloat(sections.count) * 46 + 12)
+            Divider()
+            HStack {
+                Button("Reset") { order = ""; hidden = "" }.disabled(order.isEmpty && hidden.isEmpty)
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+            .padding(14)
+        }
+        .frame(width: 400)
+    }
+}
+
+// MARK: - Notifications
+
+/// What's on the phone right now, newest first. Click to open the Notifications page.
+private struct NotificationsSection: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        let info = model.state.notifications
+        let items = Array(info.items.prefix(4))
+        HomeSection(title: "Notifications", action: { model.section = .notifications }) {
+            if !info.enabled {
+                EmptyNote(symbol: "bell.slash", title: "Phone Notifications are off", detail: "Turn them on in Notifications.")
+            } else if model.connectedPhone == nil && items.isEmpty {
+                EmptyNote(symbol: "bell", title: "Connect your phone to see notifications")
+            } else if items.isEmpty {
+                EmptyNote(symbol: "bell", title: "No Notifications", detail: "You're all caught up.")
+            } else {
+                ForEach(items) { NotificationRow(item: $0, divider: $0.id != items.last?.id) }
+            }
+        }
+    }
+}
+
+private struct NotificationRow: View {
+    @EnvironmentObject var model: AppModel
+    let item: NotificationsInfo.Item
+    let divider: Bool
+    @State private var hover = false
+
+    var body: some View {
+        Button { model.section = .notifications } label: {
+            HStack(spacing: 10) {
+                AppIcon(name: item.appName, png: item.iconPng, size: 32)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack {
+                        Text(item.title.isEmpty ? item.appName : item.title).font(.system(size: 13)).lineLimit(1)
+                        Spacer(minLength: 6)
+                        if !hover {
+                            Text(shortAgo(item.postedAt)).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        }
+                    }
+                    Text(item.text.isEmpty ? item.appName : item.text).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            .padding(.vertical, 7).padding(.horizontal, 6)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(hover ? Color.primary.opacity(0.06) : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hover = $0 }
+        .overlay(alignment: .topTrailing) {
+            if hover {
+                Button { model.notifications.dismiss(ids: [item.id]) } label: {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 13)).foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain).help("Clear on Mac and phone").accessibilityLabel("Clear").padding(.top, 8).padding(.trailing, 8)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if divider { Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5).padding(.leading, 48) }
+        }
     }
 }
 

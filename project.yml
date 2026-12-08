@@ -13,8 +13,14 @@ settings:
     CODE_SIGN_STYLE: Automatic
     CODE_SIGN_IDENTITY: "-"
     DEVELOPMENT_TEAM: ""
+    # Off here: with ad-hoc signing ("-") the hardened runtime refuses to load XyncCore.framework.
+    # scripts/release.sh turns it on and signs with Developer ID, as notarization requires.
     ENABLE_HARDENED_RUNTIME: NO
     ENABLE_USER_SCRIPT_SANDBOXING: YES
+packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    from: 2.6.0
 targets:
   XyncCore:
     type: framework
@@ -32,6 +38,7 @@ targets:
     dependencies:
       - target: XyncCore
       - target: XyncShare
+      - package: Sparkle
     info:
       path: Xync/Info.plist
       properties:
@@ -43,9 +50,20 @@ targets:
         NSLocalNetworkUsageDescription: Xync finds and talks to your phone on the local network.
         NSPhotoLibraryUsageDescription: When your desktop picture comes from Photos, Xync shows it on your phone.
         NSBonjourServices: [_xync._tcp]
+        # Sparkle updates (scripts/release.sh). The feed is the appcast.xml attached to the newest
+        # GitHub release, so it never moves; the public key checks every update's EdDSA signature.
+        SUFeedURL: https://github.com/adipanchal/xync-mac/releases/latest/download/appcast.xml
+        SUPublicEDKey: PmbLS9B9lZJX51DrB750eO5ZerTUXx/4gjtKoaaRgYo=
+        SUEnableAutomaticChecks: true
+        SUScheduledCheckInterval: 86400
         CFBundleURLTypes:
           - CFBundleURLName: com.theadidev.xync.mac
             CFBundleURLSchemes: [xync]
+    entitlements:
+      path: Xync/Xync.entitlements
+      properties:
+        # hardened runtime: the desktop picture can come from Photos (DesktopPicture.swift)
+        com.apple.security.personal-information.photos-library: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.theadidev.xync.mac

@@ -1,0 +1,24 @@
+{
+  "type": "player.state",
+  "id": "00000000-0000-4000-8000-0000000000d0",
+  "ts": 1764432000800,
+  "active": true,
+  "app": "com.spotify.music",
+  "appName": "Spotify",
+  "title": "Weightless",
+  "artist": "Marconi Union",
+  "album": "Weightless (Ambient Transmissions Vol. 2)",
+  "playing": true,
+  "positionMs": 61250,
+  "durationMs": 485000,
+  "speed": 1.0,
+  "actions": [
+    "pause",
+    "next",
+    "previous",
+    "seek"
+  ],
+  "volume": 40,
+  "artKey": "9f2c1e",
+  "payloadSize": 20480
+}

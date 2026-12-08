@@ -76,6 +76,8 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
     private var pairingTimer: DispatchWorkItem?
     private var qrSecret: Data?   // §4.12: new each time pairing mode starts, forgotten when it ends
     private var ttlTimer: DispatchSourceTimer?
+    /// No trial and no license (PROTOCOL.md §4.13): paired phones are turned away with `unlicensed`.
+    private var locked = false
 
     public init(identity: IdentityStore = IdentityStore(), pairing: PairingStore = PairingStore()) {
         self.identity = identity
@@ -235,14 +237,15 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
 
     // MARK: - Called by PeerConnection (on queue)
 
-    enum Classification { case known, paused, pairing, reject }
+    enum Classification { case known, paused, pairing, unlicensed, reject }
 
     func classify(_ hello: Hello) -> Classification {
         if let p = pairing.find(deviceId: hello.deviceId, identityPub: hello.identityPub) {
             if p.name != hello.name { pairing.save(hello) } // keep the display name current
+            if locked { return .unlicensed }
             return pairing.isPaused(p.deviceId) ? .paused : .known
         }
-        if let until = state.pairingModeUntil, until > Date() { return .pairing }
+        if !locked, let until = state.pairingModeUntil, until > Date() { return .pairing }
         return .reject
     }
 
@@ -396,6 +399,7 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
 
     public func startPairingMode() {
         queue.async { [self] in
+            guard !locked else { Log.write("pairing mode refused: no license"); return }
             state.pairingModeUntil = Date().addingTimeInterval(120)
             var rng = SystemRandomNumberGenerator() // cryptographically secure on Apple platforms
             qrSecret = Data((0..<16).map { _ in UInt8.random(in: .min ... .max, using: &rng) })
@@ -428,6 +432,22 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
             (pending[p.connectionId] ?? active.values.first { $0.id == p.connectionId })?.rejectPairing()
             state.pairing = nil
             publish()
+        }
+    }
+
+    /// Locks or unlocks syncing for the trial / license (§4.13). Locking closes every session with
+    /// `unlicensed`; after unlocking, the phones come back on their own (they keep retrying).
+    public func setLocked(_ on: Bool) {
+        queue.async { [self] in
+            guard on != locked else { return }
+            locked = on
+            if on {
+                endPairingMode()
+                if let p = state.pairing, let c = pending[p.connectionId] { c.rejectPairing() }
+                state.pairing = nil
+                for c in active.values { c.fail("unlicensed", "Xync's trial on this Mac has ended", reason: "no license") }
+            }
+            event(on ? "Locked: no trial or license" : "Unlocked")
         }
     }
 

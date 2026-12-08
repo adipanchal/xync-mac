@@ -94,8 +94,8 @@ Example: `{"type":"ping","id":"6c0c5a59-6f1e-4d1f-9a43-0e6f1f2a7b10","ts":176443
   seen beacon from the paired Mac, or after a connection that reached a **paired session**.
   A connection that ends in `not_paired` (or any other error before pairing) does **not**
   reset it, so a rejected phone backs off instead of retrying every second.
-* **Refused** (`not_paired` or `paused`): beacons don't trigger a retry. The phone tries every 5 s
-  for 5 minutes (so "Pair new phone" or "Connect" on the Mac works without touching the phone),
+* **Refused** (`not_paired`, `paused` or `unlicensed`): beacons don't trigger a retry. The phone tries every 5 s
+  for 5 minutes (so "Pair new phone", "Connect" or a license on the Mac works without touching the phone),
   then every 30 s. A network change or the user tapping Reconnect tries at once.
 * After a `version_mismatch`, stop reconnecting until a beacon/TXT advertises a matching
   `v`, or the user taps Retry.
@@ -341,6 +341,19 @@ proof to the transcript means it can't be replayed on another connection.
 
 Vectors: `protocol/vectors/handshake.json` (`qr` in each case).
 
+### 4.13 Mac without a license
+
+The Mac app is paid: a 14-day trial, then a license (the phone app is free). The license is
+checked on the Mac only; nothing about it goes over this protocol.
+
+* While the Mac has neither a running trial nor a valid license it is **locked**. It keeps listening
+  and advertising, finishes the handshake (§4.2) with a paired phone so the error is encrypted, then
+  sends `error {code:"unlicensed"}` and closes. It does not enter pairing mode.
+* When it becomes locked, it sends the same error on every open session and closes them.
+* **On the phone:** treat it like `paused` (a refusal, §2.2): show "Xync's trial on <Mac> has ended"
+  with a hint to buy or enter a license on the Mac, and keep retrying on the refused schedule, so the
+  phone reconnects by itself once the Mac is licensed. Stay paired.
+
 ---
 
 ## 5. Session rules
@@ -365,6 +378,8 @@ An **action** is a message the receiver must confirm with
 | `file.offer`, `file.accept`, `file.reject`, `file.done`, `file.cancel` | yes | yes | 2 min |
 | `file.chunk` | yes (flow control) | **no**, resume handles it (§6.3) | — |
 | `mirror.start` | yes | no (fails at once if offline) | 60 s |
+| `player.control` | yes | no (fails at once if offline) | 10 s |
+| `phone.ring` | yes | no (fails at once if offline) | 10 s |
 
 * The sender keeps unacked actions in an ordered queue. After a reconnect it sends
   `sync.snapshot` first, then re-sends queued actions **in order with their original `id`**.
@@ -422,7 +437,7 @@ has not derived session keys yet (`version_mismatch`, `handshake_failed`), other
 **encrypted**. Until a receiver has decrypted its first frame from the peer, if decryption
 fails it MAY try to parse the body as a plaintext inner frame holding an `error`, only
 to show the reason, and then closes anyway. Codes: `version_mismatch`, `not_paired`, `pairing_timeout`,
-`pairing_rejected`, `handshake_failed`, `replaced`, `paused` (§4.11), `protocol_error`.
+`pairing_rejected`, `handshake_failed`, `replaced`, `paused` (§4.11), `unlicensed` (§4.13), `protocol_error`.
 
 ---
 
@@ -913,6 +928,59 @@ The other way round, the phone fills the screen of the MacBook it draws with the
 * `payloadSize` 0 (then no `width`/`height`) = the Mac has no picture it can read; the phone then shows its
   own drawn wallpaper. A phone that never gets this message (older Mac app) does the same.
 * macOS reports still pictures only; a moving wallpaper may come as a still or not at all.
+
+### 6.14 Now playing (media controls)
+
+The Mac shows what the phone is playing (music, podcasts, videos: any app with an Android media
+session) and can play, pause, skip, seek and change its volume.
+
+**PlayerState** fields, all optional except `active`:
+
+| Type | Dir | Fields |
+|---|---|---|
+| `player.state` | P→M | `active`: bool, `app?` (package name), `appName?`, `title?`, `artist?`, `album?`, `playing?`: bool, `positionMs?`, `durationMs?` (int64), `speed?`: number, `actions?`: [`play|pause|next|previous|seek`], `volume?`: int 0–100, `artKey?`: string, `payloadSize` + JPEG bytes |
+| `player.control` | M→P | `action`: `play|pause|next|previous|seek|volume`, `positionMs?` (int64, for `seek`), `volume?` (int 0–100, for `volume`) |
+
+* **`player.state`**: plain message, not queued. The phone sends it right after it receives the Mac's
+  `sync.snapshot` (start of every session) and whenever something the Mac shows changes: another track,
+  play/pause, a seek, the available actions, the volume, a different app. It sends no message only because
+  the position moved on; the Mac counts it forward itself from when the message arrived:
+  `positionMs + speed × elapsed` while `playing` (`speed` defaults to 1). At most one message per 300 ms
+  (the last one wins).
+* `active: false` = nothing to control (no media session, or the last one ended); then no other fields
+  and `payloadSize` 0. The Mac hides its player.
+* The session shown: the first media session that is playing, else the one Android ranks first (the most
+  recent). A paused session stays until its app ends it.
+* `actions` = what the app allows right now; the Mac greys out the rest. `durationMs` is omitted when
+  unknown (live streams). `volume` = the volume of that session's audio stream (or of the cast device)
+  in percent, omitted when it can't be changed.
+* **Artwork**: `artKey` names the current artwork (any string, e.g. a hash). The JPEG is attached only the
+  first time a given `artKey` is sent in a session; later messages with the same key have `payloadSize` 0
+  and the Mac keeps the picture it has. No `artKey` = no artwork. The JPEG is scaled (never cropped or
+  enlarged) so its longer side is at most **512 px**, and at most **150 KiB**.
+* **`player.control`**: an action, acked once Android accepted it, not queued (fails at once if offline;
+  a play button pressed on a disconnected Mac means nothing later). Errors: `not_found` (no session any
+  more), `unsupported` (the app doesn't allow that action), `failed`. The resulting change arrives as a
+  new `player.state`; the Mac may show it early (e.g. flip the play button) and correct it when that comes.
+* Android: `MediaSessionManager.getActiveSessions` with the notification listener's component (works
+  while Notification access is on; without it the phone sends `active: false`), `MediaController` for the
+  metadata, playback state, transport controls and `setVolumeTo`.
+
+### 6.15 Find my phone
+
+The Mac makes the phone ring so the user can find it.
+
+| Type | Dir | Fields |
+|---|---|---|
+| `phone.ring` | M→P | `on`: bool (`true` = start ringing, `false` = stop) |
+
+* **`phone.ring`**: an action, acked once the phone started (or stopped) ringing, not queued (fails at once
+  if offline; a phone found meanwhile shouldn't start ringing later). Error: `failed`.
+* The phone plays its ringtone (else its alarm sound) in a loop on the alarm stream at full volume (also in silent mode),
+  vibrates, and shows a notification with **Stop**. It stops after **30 s**, on Stop, or on `on: false`,
+  and puts the alarm volume back. `on: true` while ringing starts the 30 s again.
+* The phone sends nothing when it stops; the Mac shows "ringing" for 30 s after the ack or until it sends
+  `on: false`.
 
 ---
 

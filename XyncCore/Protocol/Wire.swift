@@ -19,6 +19,7 @@ extension MirrorFrame: HasPayload {}
 extension MediaThumbs: HasPayload {}
 extension Wallpaper: HasPayload {}
 extension WallpaperMac: HasPayload {}
+extension PlayerState: HasPayload {}
 
 public struct ProtocolError: Error, CustomStringConvertible {
     public let description: String
@@ -94,6 +95,7 @@ public struct Policy: Equatable {
             return Policy(ack: true, queue: true, ttlMs: 120_000, dedupe: true)
         case "file.chunk": return Policy(ack: true, queue: false, ttlMs: nil, dedupe: false)
         case "mirror.start": return Policy(ack: true, queue: false, ttlMs: 60_000, dedupe: true)
+        case "player.control", "phone.ring": return Policy(ack: true, queue: false, ttlMs: 10_000, dedupe: true)
         case "mirror.frame", "input.tap", "input.swipe", "input.key", "input.touch", "ping", "pong":
             return Policy(ack: false, queue: false, ttlMs: nil, dedupe: false)
         default: return Policy(ack: false, queue: false, ttlMs: nil, dedupe: true)

@@ -15,7 +15,15 @@ struct MenuView: View {
         VStack(alignment: .leading, spacing: 0) {
             MenuHeader().padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 10)
 
-            if s.phones.isEmpty {
+            if model.license.status.locked {
+                HStack(spacing: 8) {
+                    Button { model.showLicenseSheet() } label: { Text("Enter Key…").frame(maxWidth: .infinity) }
+                    Button { model.openBuyPage() } label: { Text("Buy Xync").frame(maxWidth: .infinity) }
+                        .buttonStyle(.borderedProminent)
+                }
+                .controlSize(.large)
+                .padding(.horizontal, 14).padding(.bottom, 12)
+            } else if s.phones.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Get your phone's notifications, texts, calls, photos and screen right here on your Mac.")
                         .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -30,6 +38,7 @@ struct MenuView: View {
             } else {
                 VStack(spacing: 10) {
                     if let call = s.call { MenuCallModule(call: call) }
+                    if let p = model.nowPlaying, model.connectedPhone != nil { Module { MenuNowPlaying(p: p).padding(10) } }
                     MenuPrimaryModules()
                     MenuShortcuts(open: open)
                     let active = s.transfers.filter { !$0.finished }
@@ -48,12 +57,11 @@ struct MenuView: View {
 
             MenuSeparator()
             VStack(spacing: 0) {
-                if let p = model.mainPhone {
-                    MenuItemRow(title: p.paused ? "Connect \(p.name)" : "Disconnect \(p.name)") {
-                        if p.paused { model.server.connect(deviceId: p.deviceId) } else { model.server.disconnect(deviceId: p.deviceId) }
-                    }
+                if let left = model.license.status.trialLeft {
+                    MenuItemRow(title: "Buy Xync…", shortcut: left) { model.openBuyPage() }
                 }
                 MenuItemRow(title: "Open Xync") { open(.home) }
+                if Updater.enabled { MenuItemRow(title: "Check for Updates…") { Updater.shared.checkForUpdates() } }
                 MenuItemRow(title: "Settings…", shortcut: "⌘,") { open(.settings) }
                 MenuItemRow(title: "Quit Xync", shortcut: "⌘Q") { NSApp.terminate(nil) }
             }
@@ -99,12 +107,13 @@ private struct CircleIcon: View {
     let symbol: String
     var active = false
     var size: CGFloat = 26
+    var hover = false
     var body: some View {
         Image(systemName: symbol)
-            .font(.system(size: size * 0.42, weight: .semibold))
+            .font(.system(size: size * 0.4, weight: .semibold))
             .foregroundStyle(active ? Color.white : Color.primary.opacity(0.85))
             .frame(width: size, height: size)
-            .background(Circle().fill(active ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.primary.opacity(0.1))))
+            .background(Circle().fill(active ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.primary.opacity(hover ? 0.16 : 0.09))))
     }
 }
 
@@ -112,11 +121,15 @@ private struct CircleIcon: View {
 private struct Module<Content: View>: View {
     var hover = false
     @ViewBuilder let content: Content
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
+        let light = scheme == .light
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         content
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(hover ? 0.1 : 0.055)))
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5))
+            .background(shape.fill(Color.white.opacity(light ? (hover ? 0.78 : 0.58) : (hover ? 0.13 : 0.075))))
+            .overlay(shape.strokeBorder(light ? Color.black.opacity(0.05) : Color.white.opacity(0.07), lineWidth: 0.5))
+            .shadow(color: .black.opacity(light ? 0.05 : 0), radius: 1.5, y: 0.5)
     }
 }
 
@@ -157,19 +170,39 @@ private struct MenuHeader: View {
         let s = model.state
         let status = model.phoneStatus
         let phone = model.connectedPhone
+        let main = model.mainPhone
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                CircleIcon(symbol: "iphone.gen3", active: phone != nil, size: 30)
-                VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 11) {
+                if s.phones.isEmpty {
+                    Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 34, height: 34)
+                } else {
+                    PhoneThumb(wallpaper: model.phoneWallpaper, on: phone != nil)
+                }
+                VStack(alignment: .leading, spacing: 2) {
                     Text(s.phones.isEmpty ? "Xync" : model.phoneName).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                    Text(subtitle(status)).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text(subtitle(status)).lineLimit(1)
+                        if let b = phone?.battery {
+                            Text("·")
+                            BatteryGlyph(battery: b)
+                        }
+                    }
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
-                if let b = phone?.battery { BatteryGlyph(battery: b) }
+                if let main, !model.license.status.locked {
+                    Toggle("", isOn: Binding(
+                        get: { !main.paused },
+                        set: { on in
+                            if on { model.server.connect(deviceId: main.deviceId) } else { model.server.disconnect(deviceId: main.deviceId) }
+                        }))
+                        .toggleStyle(.switch).labelsHidden()
+                        .help(main.paused ? "Connect \(main.name)" : "Disconnect \(main.name)")
+                }
             }
             if phone == nil, let d = status.detail, !s.phones.isEmpty {
                 Text(d).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, 40)
+                    .padding(.leading, 39)
                     .onTapGesture { if s.versionMismatch != nil { model.server.dismissVersionWarning() } }
             }
         }
@@ -181,18 +214,45 @@ private struct MenuHeader: View {
     }
 }
 
+/// The phone in miniature: its own wallpaper behind glass, a black bezel and a thin metal edge.
+private struct PhoneThumb: View {
+    let wallpaper: NSImage?
+    let on: Bool
+    var body: some View {
+        let w: CGFloat = 22, h: CGFloat = 42
+        ZStack {
+            if let wallpaper {
+                Image(nsImage: wallpaper).resizable().interpolation(.high).scaledToFill().frame(width: w, height: h)
+            } else {
+                LinearGradient(colors: [Color(red: 0.51, green: 0.39, blue: 1), Color(red: 0.2, green: 0.14, blue: 0.5)], startPoint: .top, endPoint: .bottom)
+            }
+            LinearGradient(stops: [.init(color: .white.opacity(0.25), location: 0), .init(color: .white.opacity(0), location: 0.45)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+        .frame(width: w, height: h)
+        .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+        .padding(1.6)
+        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.black))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color(white: 0.62), lineWidth: 0.6))
+        .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
+        .saturation(on ? 1 : 0.15)
+        .opacity(on ? 1 : 0.7)
+        .accessibilityHidden(true)
+    }
+}
+
 /// Battery like the menu bar shows it: percentage, then the glyph.
 private struct BatteryGlyph: View {
     let battery: BatteryView
     var body: some View {
-        HStack(spacing: 4) {
-            Text("\(battery.level)%").font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
+        HStack(spacing: 3) {
+            Text("\(battery.level)%").monospacedDigit()
             Image(systemName: battery.charging ? "battery.100percent.bolt"
                   : battery.level > 75 ? "battery.100percent" : battery.level > 50 ? "battery.75percent"
                   : battery.level > 25 ? "battery.50percent" : battery.level > 10 ? "battery.25percent" : "battery.0percent")
-                .font(.system(size: 15))
+                .font(.system(size: 12))
                 .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(battery.level <= 15 && !battery.charging ? Color.red : Color.primary)
+                .foregroundStyle(battery.level <= 15 && !battery.charging ? Color.red : Color.secondary)
         }
     }
 }
@@ -246,8 +306,8 @@ private struct MenuPrimaryModules: View {
         HStack(spacing: 10) {
             BigModule(symbol: "rectangle.on.rectangle", title: "Mirror",
                       detail: connected ? "Phone screen" : "Not connected",
-                      active: connected, disabled: !connected) { model.openMirror() }
-            BigModule(symbol: "paperplane.fill", title: "Send Files", detail: "Or drop here", active: false) { model.chooseFilesToSend() }
+                      disabled: !connected) { model.openMirror() }
+            BigModule(symbol: "paperplane.fill", title: "Send Files", detail: "Or drop here") { model.chooseFilesToSend() }
         }
     }
 }
@@ -265,14 +325,14 @@ private struct BigModule: View {
         Button(action: action) {
             Module(hover: hover && !disabled) {
                 HStack(spacing: 8) {
-                    CircleIcon(symbol: symbol, active: active, size: 28)
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                        Text(detail).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(1)
+                    CircleIcon(symbol: symbol, active: active, size: 30)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(title).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                        Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 9).padding(.vertical, 9)
+                .padding(.horizontal, 10).padding(.vertical, 10)
             }
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
@@ -291,15 +351,17 @@ private struct MenuShortcuts: View {
     let open: OpenMainAction
     var body: some View {
         let unread = model.state.sms.threads.reduce(0) { $0 + $1.unreadCount }
-        Module {
-            HStack(spacing: 0) {
-                RoundShortcut(symbol: "message.fill", title: "Messages", badge: unread) { open(.messages) }
-                RoundShortcut(symbol: "phone.fill", title: "Calls") { open(.calls) }
-                RoundShortcut(symbol: "photo.fill.on.rectangle.fill", title: "Photos") { open(.photos) }
-                RoundShortcut(symbol: "folder.fill", title: "Files") { open(.files) }
-            }
-            .padding(.vertical, 10).padding(.horizontal, 4)
+        HStack(spacing: 0) {
+            RoundShortcut(symbol: "message.fill", title: "Messages", badge: unread) { open(.messages) }
+            RoundShortcut(symbol: "phone.fill", title: "Calls") { open(.calls) }
+            RoundShortcut(symbol: "photo.on.rectangle", title: "Photos") { open(.photos) }
+            RoundShortcut(symbol: "folder.fill", title: "Files") { open(.files) }
+            RoundShortcut(symbol: model.phoneRinging ? "speaker.slash.fill" : "bell.and.waves.left.and.right.fill",
+                          title: model.phoneRinging ? "Stop" : "Find Phone", active: model.phoneRinging) { model.findPhone.toggle() }
+                .disabled(model.connectedPhone == nil && !model.phoneRinging)
+                .opacity(model.connectedPhone == nil && !model.phoneRinging ? 0.5 : 1)
         }
+        .padding(.vertical, 4)
     }
 }
 
@@ -307,6 +369,7 @@ private struct RoundShortcut: View {
     let symbol: String
     let title: String
     var badge = 0
+    var active = false
     let action: () -> Void
     @State private var hover = false
 
@@ -314,10 +377,10 @@ private struct RoundShortcut: View {
         Button(action: action) {
             VStack(spacing: 5) {
                 Image(systemName: symbol)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(Color.primary.opacity(0.9))
-                    .frame(width: 36, height: 36)
-                    .background(Circle().fill(Color.primary.opacity(hover ? 0.18 : 0.1)))
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(active ? Color.white : Color.primary.opacity(0.85))
+                    .frame(width: 40, height: 40)
+                    .background { if active { Circle().fill(Color.accentColor) } else { RoundShortcutDisc(hover: hover) } }
                     .overlay(alignment: .topTrailing) {
                         if badge > 0 {
                             Text(badge > 99 ? "99+" : "\(badge)").font(.system(size: 9.5, weight: .bold)).foregroundStyle(.white)
@@ -391,5 +454,18 @@ private struct MenuNotificationRow: View {
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .onTapGesture { open(.notifications) }
+    }
+}
+
+/// The round button's disc: a white platter in light mode, a soft light one in dark, like Control Center's.
+private struct RoundShortcutDisc: View {
+    let hover: Bool
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        let light = scheme == .light
+        Circle()
+            .fill(Color.white.opacity(light ? (hover ? 0.8 : 0.6) : (hover ? 0.16 : 0.09)))
+            .overlay(Circle().strokeBorder(light ? Color.black.opacity(0.05) : Color.white.opacity(0.07), lineWidth: 0.5))
+            .shadow(color: .black.opacity(light ? 0.05 : 0), radius: 1.5, y: 0.5)
     }
 }

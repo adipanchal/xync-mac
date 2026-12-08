@@ -1,0 +1,283 @@
+import Foundation
+import IOKit
+
+/// Xync for Mac is paid: a 14-day trial from the first launch, then a Dodo Payments license key
+/// (PROTOCOL.md §4.13 for what the phone sees). Everything here runs on the Mac; the phone app is free.
+/// Only official builds (scripts/release.sh and scripts/make-dmg.sh compile with `XYNC_OFFICIAL`) have a
+/// trial: Xync is open source, and a copy someone builds from source is free, with no trial and no key.
+public enum LicenseConfig {
+    public static let trialDays = 14
+    /// How long a license keeps working without reaching Dodo to re-check it (a refund, a cancelled
+    /// key disabled in Dodo or a deactivation shows up at the next check).
+    public static let offlineGraceDays = 30
+    /// How often a licensed Mac re-checks its key while it can reach the internet.
+    public static let checkEvery: TimeInterval = 24 * 3600
+
+    /// The products a key may belong to: the `product_id` (pdt_…) of every Xync product in the Dodo
+    /// dashboard (the lifetime license, in test and live mode). Dodo's license endpoints accept
+    /// keys from *any* Dodo store, so without this check a key from someone else's store would work.
+    /// Empty: debug builds accept any product, release builds refuse every key.
+    public static let productIds: Set<String> = []
+
+    /// Where "Buy Xync" goes: the pricing on the website.
+    public static let buyURL = URL(string: "https://adipanchal.github.io/xync-web/#pricing")!
+}
+
+/// A key activated on this Mac.
+public struct LicenseInfo: Codable, Equatable, Sendable {
+    public var key: String
+    /// Dodo's activation instance (lki_…), needed to deactivate.
+    public var instanceId: String
+    /// The Mac it was activated on (IOPlatformUUID). A copied record on another Mac doesn't count.
+    public var macId: String
+    public var productId: String?
+    public var productName: String?
+    public var customerName: String?
+    public var customerEmail: String?
+    public var activatedAt: Date
+    public var lastValidated: Date
+    /// Dodo said the key is no longer valid (refund, key disabled, instance removed).
+    public var revoked = false
+    /// Activated against Dodo's test mode (debug builds only).
+    public var testMode = false
+}
+
+/// What's stored (Keychain, see `KeychainLicenseStorage`).
+public struct LicenseRecord: Codable, Equatable, Sendable {
+    public var trialStart: Date
+    /// The latest time Xync has seen, so turning the clock back doesn't stretch the trial.
+    public var lastSeen: Date
+    public var license: LicenseInfo?
+
+    public init(trialStart: Date, lastSeen: Date? = nil, license: LicenseInfo? = nil) {
+        self.trialStart = trialStart
+        self.lastSeen = lastSeen ?? trialStart
+        self.license = license
+    }
+}
+
+public enum LicenseStatus: Equatable, Sendable {
+    /// In the trial: every feature works.
+    case trial(endsAt: Date, daysLeft: Int)
+    case licensed(LicenseInfo)
+    /// Licensed, but not checked for longer than the offline grace: locked until a check succeeds.
+    case checkNeeded(LicenseInfo)
+    /// Trial over, no working license. `revoked` holds a key Dodo turned down.
+    case expired(revoked: LicenseInfo?)
+    /// Built from source, not an official release: free, nothing to check.
+    case sourceBuild
+
+    /// Xync stops syncing with the phone.
+    public var locked: Bool {
+        switch self {
+        case .trial, .licensed, .sourceBuild: return false
+        case .checkNeeded, .expired: return true
+        }
+    }
+
+    public var license: LicenseInfo? {
+        switch self {
+        case .licensed(let l), .checkNeeded(let l): return l
+        case .expired(let l): return l
+        case .trial, .sourceBuild: return nil
+        }
+    }
+
+    /// From the stored record. `now` is clamped to `lastSeen` (clock turned back).
+    public static func of(_ r: LicenseRecord, now: Date, macId: String) -> LicenseStatus {
+        let now = max(now, r.lastSeen)
+        let mine = r.license.flatMap { $0.macId == macId ? $0 : nil }
+        if let l = mine, !l.revoked {
+            if now.timeIntervalSince(l.lastValidated) <= Double(LicenseConfig.offlineGraceDays) * 86400 { return .licensed(l) }
+        }
+        let end = r.trialStart.addingTimeInterval(Double(LicenseConfig.trialDays) * 86400)
+        if now < end {
+            return .trial(endsAt: end, daysLeft: max(1, Int((end.timeIntervalSince(now) / 86400).rounded(.up))))
+        }
+        if let l = mine, !l.revoked { return .checkNeeded(l) }
+        return .expired(revoked: mine?.revoked == true ? mine : nil)
+    }
+}
+
+// MARK: - Storage
+
+public protocol LicenseStorage: AnyObject {
+    func load() -> LicenseRecord?
+    func save(_ record: LicenseRecord)
+}
+
+public final class MemoryLicenseStorage: LicenseStorage {
+    public var record: LicenseRecord?
+    public init(_ record: LicenseRecord? = nil) { self.record = record }
+    public func load() -> LicenseRecord? { record }
+    public func save(_ record: LicenseRecord) { self.record = record }
+}
+
+/// One login-Keychain item, so the trial survives deleting the app and its preferences.
+/// The record sits in the item's attributes, not its secret data: macOS lets a rebuilt (re-signed)
+/// app read and update attributes without a password prompt. The item is never deleted (a rebuilt
+/// app may not delete what an older build created), only updated. A copy in UserDefaults covers a
+/// Keychain that can't be read; the earlier trial start of the two wins.
+public final class KeychainLicenseStorage: LicenseStorage {
+    private let service = "com.theadidev.xync.mac.license"
+    private let account = "license"
+    private let defaultsKey = "licenseRecord"
+    private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+
+    private var base: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+    }
+
+    public func load() -> LicenseRecord? {
+        var q = base
+        q[kSecReturnAttributes as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: CFTypeRef?
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        let attrs = out as? [String: Any]
+        var fromKeychain = (attrs?[kSecAttrGeneric as String] as? Data).flatMap { try? Self.decoder.decode(LicenseRecord.self, from: $0) }
+        // an item without a readable record still tells when the trial began
+        if fromKeychain == nil, let created = attrs?[kSecAttrCreationDate as String] as? Date { fromKeychain = LicenseRecord(trialStart: created) }
+        if status != errSecSuccess, status != errSecItemNotFound { Log.write("license: Keychain read failed (\(status))") }
+        let fromDefaults = defaults.data(forKey: defaultsKey).flatMap { try? Self.decoder.decode(LicenseRecord.self, from: $0) }
+        guard var r = fromKeychain ?? fromDefaults else { return nil }
+        if let d = fromDefaults {
+            r.trialStart = min(r.trialStart, d.trialStart)
+            r.lastSeen = max(r.lastSeen, d.lastSeen)
+            if r.license == nil { r.license = d.license }
+        }
+        return r
+    }
+
+    public func save(_ record: LicenseRecord) {
+        guard let data = try? Self.encoder.encode(record) else { return }
+        defaults.set(data, forKey: defaultsKey)
+        let update = SecItemUpdate(base as CFDictionary, [kSecAttrGeneric as String: data] as CFDictionary)
+        if update == errSecItemNotFound {
+            var q = base
+            q[kSecValueData as String] = Data()
+            q[kSecAttrGeneric as String] = data
+            q[kSecAttrLabel as String] = "Xync license"
+            let add = SecItemAdd(q as CFDictionary, nil)
+            if add != errSecSuccess { Log.write("license: Keychain add failed (\(add))") }
+        } else if update != errSecSuccess {
+            Log.write("license: Keychain update failed (\(update))")
+        }
+    }
+
+    private static let encoder: JSONEncoder = { let e = JSONEncoder(); e.dateEncodingStrategy = .secondsSince1970; return e }()
+    private static let decoder: JSONDecoder = { let d = JSONDecoder(); d.dateDecodingStrategy = .secondsSince1970; return d }()
+}
+
+/// This Mac's hardware UUID (IOPlatformUUID), the same one System Information shows.
+public func macHardwareId() -> String {
+    let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+    defer { IOObjectRelease(service) }
+    let uuid = IORegistryEntryCreateCFProperty(service, "IOPlatformUUID" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
+    return uuid ?? "unknown"
+}
+
+// MARK: - Dodo Payments
+
+public enum LicenseError: LocalizedError, Equatable {
+    case empty
+    case notFound
+    case inactive
+    case limitReached
+    case wrongProduct
+    case notConfigured
+    case offline(String)
+    case server(Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .empty: return "Enter your license key."
+        case .notFound: return "That license key doesn't exist. Check it against the email from your purchase."
+        case .inactive: return "That license key isn't active. It may have been refunded or disabled."
+        case .limitReached: return "That license key is already in use on as many Macs as it allows. Deactivate it on another Mac first."
+        case .wrongProduct: return "That license key isn't for Xync."
+        case .notConfigured: return "This build of Xync can't activate licenses yet."
+        case .offline(let why): return "Couldn't reach the license server. Check your internet connection and try again. (\(why))"
+        case .server(let code): return "The license server had a problem (\(code)). Try again in a moment."
+        }
+    }
+}
+
+/// Dodo's public license endpoints (no API key): POST /licenses/activate, /validate, /deactivate.
+public struct DodoLicenseClient: Sendable {
+    public struct Activation: Equatable, Sendable {
+        public var instanceId: String
+        public var productId: String?
+        public var productName: String?
+        public var customerName: String?
+        public var customerEmail: String?
+    }
+
+    public var session: URLSession = .shared
+
+    public init(session: URLSession = .shared) { self.session = session }
+
+    static func host(test: Bool) -> URL { URL(string: test ? "https://test.dodopayments.com" : "https://live.dodopayments.com")! }
+
+    public func activate(key: String, name: String, test: Bool) async throws -> Activation {
+        let (status, data) = try await post("licenses/activate", ["license_key": key, "name": name], test: test)
+        switch status {
+        case 200, 201: break
+        case 403: throw LicenseError.inactive
+        case 404: throw LicenseError.notFound
+        case 422: throw LicenseError.limitReached
+        default: throw LicenseError.server(status)
+        }
+        return try Self.parseActivation(data)
+    }
+
+    /// Whether the key is active, unexpired, and (with `instanceId`) still activated here.
+    public func validate(key: String, instanceId: String, test: Bool) async throws -> Bool {
+        let (status, data) = try await post("licenses/validate", ["license_key": key, "license_key_instance_id": instanceId], test: test)
+        switch status {
+        case 200: return try Self.parseValid(data)
+        case 403, 404: return false
+        default: throw LicenseError.server(status)
+        }
+    }
+
+    /// Frees this Mac's activation. An instance that's already gone counts as done.
+    public func deactivate(key: String, instanceId: String, test: Bool) async throws {
+        let (status, _) = try await post("licenses/deactivate", ["license_key": key, "license_key_instance_id": instanceId], test: test)
+        switch status {
+        case 200...299, 403, 404: return
+        default: throw LicenseError.server(status)
+        }
+    }
+
+    static func parseActivation(_ data: Data) throws -> Activation {
+        struct Product: Decodable { let product_id: String?; let name: String? }
+        struct Customer: Decodable { let name: String?; let email: String? }
+        struct Body: Decodable { let id: String; let product: Product?; let customer: Customer? }
+        guard let b = try? JSONDecoder().decode(Body.self, from: data) else { throw LicenseError.server(-1) }
+        return Activation(instanceId: b.id, productId: b.product?.product_id, productName: b.product?.name,
+                          customerName: b.customer?.name, customerEmail: b.customer?.email)
+    }
+
+    static func parseValid(_ data: Data) throws -> Bool {
+        struct Body: Decodable { let valid: Bool }
+        guard let b = try? JSONDecoder().decode(Body.self, from: data) else { throw LicenseError.server(-1) }
+        return b.valid
+    }
+
+    private func post(_ path: String, _ body: [String: String], test: Bool) async throws -> (Int, Data) {
+        var req = URLRequest(url: Self.host(test: test).appendingPathComponent(path), timeoutInterval: 20)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.httpBody = try JSONEncoder().encode(body)
+        do {
+            let (data, resp) = try await session.data(for: req)
+            return ((resp as? HTTPURLResponse)?.statusCode ?? 0, data)
+        } catch {
+            throw LicenseError.offline(error.localizedDescription)
+        }
+    }
+}

@@ -16,13 +16,17 @@ struct Tone: Identifiable, Hashable {
 
     static let ringtoneKey = "ringtone"
     static let messageToneKey = "messageTone"
+    static let notificationToneKey = "notificationTone"
     static let silent = "none"
+    /// Other notifications: play whatever the message tone is.
+    static let sameAsMessage = "same"
 
     private static let library = "/System/Library/PrivateFrameworks/ToneLibrary.framework/Versions/A/Resources"
     /// Newer tones carry this in the file name; macOS lists them first and the others under "Classic".
     private static let newSuffix = "-EncoreInfinitum"
     private static let userSounds = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Sounds").path
-    private static let installedPrefix = "Xync Message Tone - "
+    private static let messagePrefix = "Xync Message Tone - "
+    private static let notificationPrefix = "Xync Notification Tone - "
 
     static func ringtones() -> [Group] {
         let all = files("\(library)/Ringtones")
@@ -33,7 +37,7 @@ struct Tone: Identifiable, Hashable {
         groups([("Text Tones", files("\(library)/AlertTones/EncoreInfinitum") + files("\(library)/AlertTones/Modern")),
                 ("Classic", files("\(library)/AlertTones/Classic")),
                 ("Alert Sounds", files("/System/Library/Sounds")),
-                ("Your Sounds", files(userSounds).filter { !$0.name.hasPrefix(installedPrefix) })])
+                ("Your Sounds", files(userSounds).filter { !$0.name.hasPrefix(messagePrefix) && !$0.name.hasPrefix(notificationPrefix) })])
     }
 
     private static func groups(_ g: [(String, [Tone])]) -> [Group] {
@@ -49,19 +53,34 @@ struct Tone: Identifiable, Hashable {
     /// Makes `path` the sound of message banners. Notification Center plays the sound (so Focus and the
     /// notification settings still apply), but only finds PCM files in ~/Library/Sounds: put a copy there.
     static func installMessageTone(_ path: String) throws {
+        try install(path, prefix: messagePrefix, key: SystemNotificationPresenter.messageSoundKey, standard: nil)
+    }
+
+    /// The same for every other notification; `sameAsMessage` leaves them on the message tone.
+    static func installNotificationTone(_ path: String) throws {
+        if path == sameAsMessage {
+            try install("", prefix: notificationPrefix, key: SystemNotificationPresenter.otherSoundKey, standard: nil)
+        } else {
+            try install(path, prefix: notificationPrefix, key: SystemNotificationPresenter.otherSoundKey,
+                        standard: SystemNotificationPresenter.standardSound)
+        }
+    }
+
+    /// `standard` is what "" (the standard sound) is saved as; nil removes the key.
+    private static func install(_ path: String, prefix: String, key: String, standard: String?) throws {
         let fm = FileManager.default
-        var installed: String?
+        var installed = standard
         if path == silent {
             installed = ""
         } else if !path.isEmpty {
             let source = URL(fileURLWithPath: path)
-            let name = installedPrefix + source.deletingPathExtension().lastPathComponent + ".caf"
+            let name = prefix + source.deletingPathExtension().lastPathComponent + ".caf"
             try fm.createDirectory(atPath: userSounds, withIntermediateDirectories: true)
             try convert(source, to: URL(fileURLWithPath: userSounds).appendingPathComponent(name))
             installed = name
         }
-        UserDefaults.standard.set(installed, forKey: SystemNotificationPresenter.messageSoundKey)
-        for old in (try? fm.contentsOfDirectory(atPath: userSounds)) ?? [] where old.hasPrefix(installedPrefix) && old != installed {
+        UserDefaults.standard.set(installed, forKey: key)
+        for old in (try? fm.contentsOfDirectory(atPath: userSounds)) ?? [] where old.hasPrefix(prefix) && old != installed {
             try? fm.removeItem(atPath: "\(userSounds)/\(old)")
         }
     }
@@ -93,9 +112,13 @@ final class TonePreview: ObservableObject {
 
     func play(_ path: String, for key: String) {
         stop()
+        var path = path
+        if key == Tone.notificationToneKey, path == Tone.sameAsMessage {
+            path = UserDefaults.standard.string(forKey: Tone.messageToneKey) ?? ""
+        }
         guard path != Tone.silent else { return }
         let length: TimeInterval
-        if key == Tone.messageToneKey {
+        if key == Tone.messageToneKey || key == Tone.notificationToneKey {
             // "" = the standard notification sound, which has no file of its own: play the Mac's alert sound.
             if path.isEmpty { NSSound.beep(); return }
             length = ringer.play(path, loops: false)

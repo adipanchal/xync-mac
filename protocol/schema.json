@@ -41,7 +41,7 @@
                           "deviceId": "uuid", "name": "string", "platform": "enum:macos|android",
                           "protocolVersion": "int", "identityPub": "b64", "ephemeralPub": "b64" } },
     "error":          { "dir": "both", "phase": "any", "fields": {
-                          "code": "enum:version_mismatch|not_paired|pairing_timeout|pairing_rejected|handshake_failed|replaced|paused|protocol_error",
+                          "code": "enum:version_mismatch|not_paired|pairing_timeout|pairing_rejected|handshake_failed|replaced|paused|unlicensed|protocol_error",
                           "message?": "string" } },
 
     "pair.request":   { "dir": "both", "phase": "pairing", "fields": { "proof?": "string" } },
@@ -129,6 +129,12 @@
     "wallpaper":      { "dir": "P>M",  "payload": true, "fields": { "refId": "uuid", "screenWidth": "int", "screenHeight": "int",
                           "width?": "int", "height?": "int", "error?": "enum:permission_denied|unavailable|failed", "payloadSize": "int" } },
     "wallpaper.mac":  { "dir": "M>P",  "payload": true, "fields": { "width?": "int", "height?": "int", "payloadSize": "int" } },
+    "player.state":   { "dir": "P>M",  "payload": true, "fields": { "active": "bool", "app?": "string", "appName?": "string", "title?": "string",
+                          "artist?": "string", "album?": "string", "playing?": "bool", "positionMs?": "int", "durationMs?": "int", "speed?": "number",
+                          "actions?": "array<enum:play|pause|next|previous|seek>", "volume?": "int", "artKey?": "string", "payloadSize": "int" } },
+    "player.control": { "dir": "M>P",  "ack": true, "queue": false, "ttlMs": 10000,
+                        "fields": { "action": "enum:play|pause|next|previous|seek|volume", "positionMs?": "int", "volume?": "int" } },
+    "phone.ring":     { "dir": "M>P",  "ack": true, "queue": false, "ttlMs": 10000, "fields": { "on": "bool" } },
 
     "dnd.state":      { "dir": "both", "fields": { "on": "bool", "origin": "uuid" } },
     "dnd.set":        { "dir": "both", "ack": true, "queue": true, "ttlMs": 120000, "fields": { "on": "bool" } },
