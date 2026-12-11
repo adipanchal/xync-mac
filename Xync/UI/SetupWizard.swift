@@ -57,9 +57,11 @@ struct SetupWizard: View {
                 .onAppear { floating = true }
                 .accessibilityHidden(true)
             Text("Xync").font(.system(size: 44, weight: .bold, design: .rounded)).padding(.top, 22)
-            Text("Your phone and your Mac, working as one.\nCalls, messages, notifications and files, right on your Mac.")
+            Text("Android and Mac, in sync.")
+                .font(.title2.weight(.medium)).multilineTextAlignment(.center).padding(.top, 8)
+            Text("Texts, calls, notifications, files, clipboard and screen mirroring.")
                 .font(.title3).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                .lineSpacing(3).padding(.top, 8).padding(.horizontal, 40)
+                .padding(.top, 6).padding(.horizontal, 40)
             Spacer().frame(height: 40)
             Button {
                 model.server.startPairingMode()
