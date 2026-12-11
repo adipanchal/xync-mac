@@ -53,7 +53,7 @@ final class PlayerInteropTests: XCTestCase {
         try p.run()
         defer { p.terminate() }
         waitUntil(8, "pairing") { state.pairing != nil }
-        server.confirmPairing()
+        server.confirmPairing(connectionId: state.pairing!.connectionId)
 
         // the phone sends what it plays when the session starts, with the artwork
         waitUntil(8, "player.state") { now != nil }

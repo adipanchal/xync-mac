@@ -296,6 +296,11 @@ public final class FilesFeature: XyncFeature {
     }
 
     private func offer(_ m: FileOffer, from deviceId: String) -> Ack {
+        // fileId names the partial file: anything but a UUID could point outside .incoming (§6.5)
+        guard isProtocolId(m.fileId) else {
+            Log.write("file.offer refused: fileId is not a UUID")
+            return Ack(refId: m.id, ok: false, error: "rejected")
+        }
         if let i = ins[m.fileId], i.state == .done { return Ack(refId: m.id, ok: true) }
         let part = incoming.appendingPathComponent("\(m.fileId).xyncpart")
         let meta = incoming.appendingPathComponent("\(m.fileId).json")

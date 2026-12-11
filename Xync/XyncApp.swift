@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Security
 import XyncCore
 import SwiftUI
 
@@ -175,8 +176,8 @@ final class AppModel: ObservableObject {
         state = s
         // the last phone was removed (not the empty list before the saved phones load at launch)
         if hadPhones, s.phones.isEmpty, !showSetup { showSetup = true }
-        pairingPanel.show(prompt: s.pairing, confirm: { [server] in server.confirmPairing() },
-                          reject: { [server] in server.rejectPairing() })
+        pairingPanel.show(prompt: s.pairing, confirm: { [server] in server.confirmPairing(connectionId: $0) },
+                          reject: { [server] in server.rejectPairing(connectionId: $0) })
         showCallPanel(s.call, error: s.callError)
         mirrorWindow.update(s.mirror, phoneName: connectedPhone?.name ?? "Phone", screen: phoneScreen)
     }
@@ -379,11 +380,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Log.write("activate link opened")
             MainActor.assumeIsolated { AppModel.shared.showLicenseSheet(key: String(key.prefix(200))) }
         }
+        // xync://send names files by path, and any web page or app can open such a link: only our own share
+        // extension is trusted; anything else asks first, or the link could copy any file to the phone.
+        let fromShareExtension = Self.sentByOwnShareExtension()
         for url in urls where url.scheme == "xync" && url.host == "send" {
             let files = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
                 .filter { $0.name == "file" }.compactMap(\.value).map { URL(fileURLWithPath: $0) } ?? []
-            Log.write("share extension: \(files.count) file(s)")
-            MainActor.assumeIsolated { AppModel.shared.files.send(files) }
+            guard !files.isEmpty else { continue }
+            Log.write("send link: \(files.count) file(s) from \(fromShareExtension ? "the share extension" : "another app or a web page")")
+            MainActor.assumeIsolated {
+                guard fromShareExtension || Self.confirmSend(files) else { Log.write("send link: cancelled"); return }
+                AppModel.shared.files.send(files)
+            }
         }
+    }
+
+    /// Whether the Apple event being handled (an xync:// link opening) was sent by the share extension
+    /// inside this app bundle, going by the sender's audit token (which a sender can't fake).
+    private static func sentByOwnShareExtension() -> Bool {
+        let tokenKey = AEKeyword(0x746F_6B6E) // 'tokn' = keySenderAuditTokenAttr
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              let token = event.attributeDescriptor(forKeyword: tokenKey)?.data, !token.isEmpty,
+              let plugIns = Bundle.main.builtInPlugInsURL?.resolvingSymlinksInPath().standardizedFileURL.path else { return false }
+        var code: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit: token] as CFDictionary, [], &code) == errSecSuccess,
+              let code, SecCodeCheckValidity(code, [], nil) == errSecSuccess else { return false }
+        var staticCode: SecStaticCode?
+        var path: CFURL?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
+              SecCodeCopyPath(staticCode, [], &path) == errSecSuccess, let path else { return false }
+        let sender = (path as URL).resolvingSymlinksInPath().standardizedFileURL.path
+        return sender.hasPrefix(plugIns + "/")
+    }
+
+    /// "Send these files to <phone>?" for a link that didn't come from the share extension.
+    @MainActor private static func confirmSend(_ files: [URL]) -> Bool {
+        let phone = AppModel.shared.state.phones.first { $0.connected }?.name ?? AppModel.shared.state.phones.last?.name
+        guard let phone else { return false } // nothing paired: nothing to send to
+        let names = files.prefix(5).map { "\u{2022} " + $0.lastPathComponent }
+            + (files.count > 5 ? ["and \(files.count - 5) more"] : [])
+        let alert = NSAlert()
+        alert.messageText = files.count == 1 ? "Send this file to \(phone)?" : "Send \(files.count) files to \(phone)?"
+        alert.informativeText = "Another app or a web page asked Xync to send:\n\n" + names.joined(separator: "\n")
+            + "\n\nOnly send if you asked for this."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Send")
+        NSApp.activate()
+        return alert.runModal() == .alertSecondButtonReturn
     }
 }

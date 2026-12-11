@@ -84,7 +84,7 @@ final class PhotosInteropTests: XCTestCase {
         try p.run()
         defer { p.terminate() }
         waitUntil(8, "pairing") { state.pairing != nil }
-        server.confirmPairing()
+        server.confirmPairing(connectionId: state.pairing!.connectionId)
         waitUntil(8, "connected") { state.phones.first?.connected == true }
 
         // §6.13: the Mac asks for the wallpaper when the session starts

@@ -261,6 +261,12 @@ After hellos, each side classifies the peer **on its own**:
 * Timeout 120 s without completion → `error {code:"pairing_timeout"}`, close.
 * `pair.reject` from either side → both close, show "Pairing rejected".
 * With a QR code (§4.12) neither side shows the code: both confirm on their own.
+* **One code at a time (Mac).** While a code is on screen, the Mac refuses every other phone that
+  asks to pair with a code: `pair.reject {reason:"busy"}`, close, and it tells its user that another
+  device tried. The phone shows "<Mac> is pairing with another device". **Confirm** and **Reject**
+  act only on the connection whose code is on screen, never on one that came after it. (Otherwise a
+  device on the same network could swap its own code in just as the user clicks Confirm.) A QR
+  pairing with a valid proof shows no code, so it is not refused.
 
 ### 4.9 Version mismatch
 
@@ -570,6 +576,9 @@ sender continues from that offset. On `file.accept`, the sender drops its in-fli
   MediaStore item on Android), then deletes it. The resume offset is what is really on
   disk (chunks are acked after `write`; not every chunk is fsynced, so after a crash the
   offset may be smaller than the last ack, and that is fine).
+* `fileId` names files on disk (the partial file), so the receiver MUST check that it is a UUID as
+  in §1 (lowercase, hyphenated, 36 chars) before anything else, and ack anything else with
+  `ok:false, error:"rejected"` without touching the disk.
 * `name` is sanitized by the receiver: path separators and control characters removed,
   leading dots stripped, at most 200 chars, empty → `file`.
 * Save locations: Android `Downloads/Xync`, Mac `~/Downloads/Xync`. Name clashes → `name (1).ext`.

@@ -3,6 +3,21 @@ import Foundation
 public let protocolVersion = 1
 
 public func newId() -> String { UUID().uuidString.lowercased() }
+
+/// A UUID exactly as §1 writes it (lowercase, hyphenated, 36 chars). Check ids from the phone this way
+/// before they name anything on disk (§6.5 `fileId`).
+public func isProtocolId(_ s: String) -> Bool {
+    let u = Array(s.utf8)
+    guard u.count == 36 else { return false }
+    for (i, c) in u.enumerated() {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != UInt8(ascii: "-") { return false }
+        } else if !((c >= UInt8(ascii: "0") && c <= UInt8(ascii: "9")) || (c >= UInt8(ascii: "a") && c <= UInt8(ascii: "f"))) {
+            return false
+        }
+    }
+    return true
+}
 public func nowMs() -> Int64 { Int64((Date().timeIntervalSince1970 * 1000).rounded()) }
 
 /// Every protocol message: a Codable struct with a static wire `type` (PROTOCOL.md §1.1).

@@ -8,7 +8,8 @@ final class PairingPanelController {
     private var panel: NSPanel?
     private var shownFor: UUID?
 
-    func show(prompt: XyncState.PairingPrompt?, confirm: @escaping () -> Void, reject: @escaping () -> Void) {
+    /// `confirm` / `reject` get the connection id of the code the panel shows (§4.8).
+    func show(prompt: XyncState.PairingPrompt?, confirm: @escaping (UUID) -> Void, reject: @escaping (UUID) -> Void) {
         guard let prompt else {
             panel?.close(); panel = nil; shownFor = nil
             return
@@ -37,8 +38,8 @@ final class PairingPanelController {
 
 struct PairingView: View {
     let prompt: XyncState.PairingPrompt
-    let confirm: () -> Void
-    let reject: () -> Void
+    let confirm: (UUID) -> Void
+    let reject: (UUID) -> Void
 
     var body: some View {
         VStack(spacing: 14) {
@@ -52,9 +53,14 @@ struct PairingView: View {
                  : prompt.phoneConfirmed && !prompt.localConfirmed ? "Your phone said yes. Click Connect if the numbers match."
                  : "Only connect if the numbers match. This keeps strangers out.")
                 .font(.caption).foregroundStyle(.secondary)
+            if prompt.othersTried > 0 {
+                Label("Another device also tried to connect. If this isn\u{2019}t the number on your phone, click Cancel.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.orange).multilineTextAlignment(.center)
+            }
             HStack {
-                Button("Cancel", role: .cancel, action: reject)
-                Button("Connect", action: confirm).keyboardShortcut(.defaultAction).disabled(prompt.localConfirmed)
+                Button("Cancel", role: .cancel) { reject(prompt.connectionId) }
+                Button("Connect") { confirm(prompt.connectionId) }.keyboardShortcut(.defaultAction).disabled(prompt.localConfirmed)
             }
         }
         .padding(24)

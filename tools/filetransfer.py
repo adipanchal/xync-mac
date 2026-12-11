@@ -9,10 +9,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import mimetypes
+import re
 from pathlib import Path
 
 import xyncproto as bp
 
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")  # §1
 CHUNK = 256 * 1024
 WINDOW = 32  # PROTOCOL.md §6.5
 
@@ -151,6 +153,8 @@ class Files:
         """Returns (ok, error) for the ack."""
         t, fid = msg["type"], msg.get("fileId")
         if t == "file.offer":
+            if not isinstance(fid, str) or not UUID_RE.fullmatch(fid):
+                return False, "rejected"  # §6.5: fileId names the partial file; only a §1 UUID may
             i = self.ins.get(fid)
             if i and i["state"] == "done":
                 return True, None

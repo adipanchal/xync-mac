@@ -47,7 +47,7 @@ final class SmsCallsInteropTests: XCTestCase {
         defer { p.terminate() }
         func say(_ cmd: String) { i.fileHandleForWriting.write(Data((cmd + "\n").utf8)) }
         waitUntil(8, "pairing") { state.pairing != nil }
-        server.confirmPairing()
+        server.confirmPairing(connectionId: state.pairing!.connectionId)
         waitUntil(8, "connected") { state.phones.first?.connected == true }
 
         // the snapshot fixture has a ringing call

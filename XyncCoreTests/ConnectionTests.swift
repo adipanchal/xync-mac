@@ -72,6 +72,62 @@ final class ConnectionInteropTests: XCTestCase {
         XCTAssertEqual(state.phones.count, 1)
     }
 
+    /// §4.8 one code at a time: a second phone asking to pair while a code is on screen is refused with
+    /// `busy` and never replaces that code; Confirm acts only on the connection whose code was shown.
+    func testSecondPhoneCannotReplaceTheCodeOnScreen() throws {
+        let python = ProtocolTests.root.appendingPathComponent("tools/.venv/bin/python")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: python.path), "needs tools/.venv")
+        let suite = "xync-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        var state = XyncState()
+        server.onState = { state = $0 }
+        server.start()
+        defer { server.stop() }
+        waitUntil(5, "listening") { state.listening }
+
+        func phone(_ name: String) throws -> Process {
+            let p = Process(), o = Pipe()
+            p.executableURL = python
+            p.currentDirectoryURL = ProtocolTests.root
+            p.arguments = ["tools/fakepeer.py", "--as", "phone", "--ephemeral", "--auto-confirm", "--no-beacon", "--no-bonjour",
+                           "--no-prompt", "--connect", "127.0.0.1:\(state.port!)", "--name", name]
+            p.standardOutput = o; p.standardError = o
+            o.fileHandleForReading.readabilityHandler = { [weak self] h in
+                let s = String(decoding: h.availableData, as: UTF8.self)
+                self?.outLock.withLock { self?.output += s }
+            }
+            try p.run()
+            return p
+        }
+
+        server.startPairingMode()
+        let real = try phone("Real Phone")
+        defer { real.terminate() }
+        waitUntil(8, "code on screen") { state.pairing != nil }
+        let shown = state.pairing!
+        XCTAssertEqual(shown.phoneName, "Real Phone")
+
+        let intruder = try phone("Intruder")
+        defer { intruder.terminate() }
+        waitUntil(8, "intruder refused") { (state.pairing?.othersTried ?? 0) >= 1 && out.contains("busy") }
+        XCTAssertEqual(state.pairing?.connectionId, shown.connectionId, "the code on screen stays the real phone's")
+        XCTAssertEqual(state.pairing?.phoneName, "Real Phone")
+        XCTAssertEqual(state.pairing?.code, shown.code)
+
+        // a click meant for some other prompt does nothing
+        server.confirmPairing(connectionId: UUID())
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertEqual(state.phones.count, 0)
+
+        server.confirmPairing(connectionId: shown.connectionId)
+        waitUntil(8, "real phone paired") { state.phones.first?.connected == true }
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5)) // the intruder keeps retrying
+        XCTAssertEqual(state.phones.map(\.name), ["Real Phone"])
+    }
+
     func testDisconnectReconnectAndRemove() throws {
         let python = ProtocolTests.root.appendingPathComponent("tools/.venv/bin/python")
         try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: python.path), "needs tools/.venv")
@@ -104,7 +160,7 @@ final class ConnectionInteropTests: XCTestCase {
         try p.run()
         defer { p.terminate() }
         waitUntil(8, "pairing prompt") { state.pairing != nil }
-        server.confirmPairing()
+        server.confirmPairing(connectionId: state.pairing!.connectionId)
         waitUntil(8, "connected") { state.phones.first?.connected == true }
         let id = state.phones[0].deviceId
 
@@ -133,7 +189,7 @@ final class ConnectionInteropTests: XCTestCase {
         say("forget")
         say("pair")
         waitUntil(35, "pairing prompt again") { state.pairing != nil }
-        server.confirmPairing()
+        server.confirmPairing(connectionId: state.pairing!.connectionId)
         waitUntil(8, "paired again") { state.phones.first?.connected == true }
         XCTAssertEqual(state.phones.first?.paused, false)
 
@@ -142,7 +198,7 @@ final class ConnectionInteropTests: XCTestCase {
         waitUntil(5, "removed") { state.phones.isEmpty }
         server.startPairingMode()
         waitUntil(35, "pairing prompt after removal") { state.pairing != nil }
-        server.confirmPairing()
+        server.confirmPairing(connectionId: state.pairing!.connectionId)
         waitUntil(8, "connected after removal") { state.phones.first?.connected == true }
     }
 
@@ -178,7 +234,7 @@ final class ConnectionInteropTests: XCTestCase {
         try p.run()
         defer { p.terminate() }
         waitUntil(8, "pairing prompt") { state.pairing != nil }
-        server.confirmPairing()
+        server.confirmPairing(connectionId: state.pairing!.connectionId)
         waitUntil(8, "connected") { state.phones.first?.connected == true }
 
         server.setLocked(true)

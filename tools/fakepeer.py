@@ -649,6 +649,14 @@ class Peer:
             await s.close("not_paired")
 
     async def _start_pairing(self, s: Session):
+        cur = self.active
+        if self.role == "mac" and cur is not None and cur is not s and cur.state == "pairing":
+            # §4.8 one code at a time: never let a newcomer replace the code on screen. (Simplified: the real
+            # Mac waits for the phone's pair.request, so a QR pairing with a valid proof still gets through.)
+            self.banner(f"'{s.peer_name}' asked to pair while another code is showing: busy")
+            await s.send(bp.make_msg("pair.reject", reason="busy"))
+            await s.close("busy")
+            return
         s.state = "pairing"
         s.pairing_started = time.monotonic()
         s.local_confirmed = s.remote_confirmed = False
@@ -793,6 +801,9 @@ class Peer:
                 await self._maybe_paired(s)
             elif t == "pair.reject":
                 reason = msg.get("reason")
+                if reason == "busy":  # §4.8: another phone's code is on the Mac's screen
+                    self.banner("The Mac is pairing with another device (busy)")
+                    raise Closed("busy")
                 self.banner("This QR code has expired" if reason == "qr_invalid" else "peer rejected pairing")
                 raise Closed("qr_invalid" if reason == "qr_invalid" else "pairing_rejected")
             elif t == "pair.request":

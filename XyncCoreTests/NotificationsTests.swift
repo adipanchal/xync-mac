@@ -80,7 +80,7 @@ final class NotificationsInteropTests: XCTestCase {
 
         var (p1, in1) = try phone()
         waitUntil(8, "pairing prompt") { state.pairing != nil }
-        server.confirmPairing()
+        server.confirmPairing(connectionId: state.pairing!.connectionId)
         waitUntil(8, "connected") { state.phones.first?.connected == true }
 
         // snapshot (fixture: WhatsApp "Mom" + Gmail) -> added quietly, no banners

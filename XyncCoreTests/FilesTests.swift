@@ -21,6 +21,34 @@ final class FilesInteropTests: XCTestCase {
         XCTAssertEqual(FilesFeature.sanitize("a\nb:c/d.txt"), "abcd.txt")
     }
 
+    func testProtocolId() {
+        XCTAssertTrue(isProtocolId(newId()))
+        XCTAssertTrue(isProtocolId("c0ffee00-1234-4abc-8def-001122334455"))
+        XCTAssertFalse(isProtocolId("C0FFEE00-1234-4ABC-8DEF-001122334455"), "§1: lowercase")
+        XCTAssertFalse(isProtocolId("c0ffee00123414abc18def1001122334455"))
+        XCTAssertFalse(isProtocolId("../../../Library/LaunchAgents/evil0"))
+        XCTAssertFalse(isProtocolId("c0ffee00-1234-4abc-8def-00112233445/"))
+        XCTAssertFalse(isProtocolId(""))
+    }
+
+    /// §6.5: a fileId that isn't a UUID is refused before anything touches the disk (it names the partial file).
+    func testOfferWithPathInFileIdIsRefused() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("xync-tests-\(UUID().uuidString)")
+        let downloads = tmp.appendingPathComponent("a/b/downloads")
+        try FileManager.default.createDirectory(at: downloads.appendingPathComponent(".incoming"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let files = FilesFeature(directory: downloads)
+        for bad in ["../../../escaped", "/tmp/escaped", "f1"] {
+            let r = files.handle(FileOffer(fileId: bad, name: "x.txt", size: 3, mime: "text/plain"), payload: Data(), from: "phone")
+            guard case .handled(let ack?) = r else { return XCTFail("no ack for \(bad)") }
+            XCTAssertFalse(ack.ok, bad)
+            XCTAssertEqual(ack.error, "rejected", bad)
+        }
+        let leftovers = FileManager.default.enumerator(atPath: tmp.path)?.compactMap { $0 as? String }
+            .filter { $0.hasSuffix(".xyncpart") || $0.hasSuffix(".json") } ?? []
+        XCTAssertEqual(leftovers, [], "nothing written anywhere")
+    }
+
     func testBothDirectionsWithResume() throws {
         let python = ProtocolTests.root.appendingPathComponent("tools/.venv/bin/python")
         try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: python.path), "needs tools/.venv")
@@ -54,7 +82,7 @@ final class FilesInteropTests: XCTestCase {
         try p.run()
         defer { p.terminate() }
         waitUntil(8, "pairing") { state.pairing != nil }
-        server.confirmPairing()
+        server.confirmPairing(connectionId: state.pairing!.connectionId)
         waitUntil(8, "connected") { state.phones.first?.connected == true }
 
         // phone -> Mac (the phone drops after 3 chunks, reconnects, the Mac tells it where to resume)

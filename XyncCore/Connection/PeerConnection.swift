@@ -250,14 +250,14 @@ final class PeerConnection {
             // the code only once the phone's pair.request says it's not a QR pairing, so it never flashes (§4.12)
             queue.asyncAfter(deadline: .now() + 2) { [weak self] in
                 guard let self, self.phase == .pairing, !self.viaQR else { return }
-                self.showCode()
+                self.showCode(phoneAsked: false)
             }
         }
     }
 
     private func phoneRequested(_ r: PairRequest) {
         guard phase == .pairing else { return }
-        guard let proof = r.proof else { showCode(); return }
+        guard let proof = r.proof else { showCode(phoneAsked: true); return }
         guard let k = keys, server?.checkQRProof(proof, transcript: k.transcript) == true else {
             Log.write("conn \(remoteAddress): QR proof doesn't match (expired or wrong code)")
             send(PairReject(reason: "qr_invalid"))
@@ -269,10 +269,18 @@ final class PeerConnection {
         confirmPairing()
     }
 
-    private func showCode() {
+    /// `phoneAsked`: the phone's pair.request (without proof) asked for the code; otherwise the 2 s fallback,
+    /// which may still turn out to be a QR pairing and so is never refused.
+    private func showCode(phoneAsked: Bool) {
         guard phase == .pairing, !codeShown else { return }
+        guard server?.pairingStarted(self) == true else {
+            guard phoneAsked else { return }
+            // another phone's code is on screen (§4.8)
+            send(PairReject(reason: "busy"))
+            queue.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.close("busy: another code is on screen") }
+            return
+        }
         codeShown = true
-        server?.pairingStarted(self)
     }
 
     private func startPaired() {

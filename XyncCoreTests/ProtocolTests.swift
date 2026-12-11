@@ -169,7 +169,7 @@ final class InteropTests: XCTestCase {
         defer { if p1.isRunning { p1.terminate() } }
         wait(for: [gotPrompt], timeout: 8)
         XCTAssertEqual(latest.pairing?.code.count, 6)
-        server.confirmPairing()
+        server.confirmPairing(connectionId: latest.pairing!.connectionId)
         wait(for: [gotBattery], timeout: 8) // fixture snapshot: battery 81 %
         XCTAssertEqual(latest.phones.count, 1)
         XCTAssertTrue(latest.phones[0].connected)

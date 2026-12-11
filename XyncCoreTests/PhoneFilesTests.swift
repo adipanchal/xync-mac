@@ -76,7 +76,7 @@ final class PhoneFilesInteropTests: XCTestCase {
         try p.run()
         defer { p.terminate() }
         waitUntil(8, "pairing") { state.pairing != nil }
-        server.confirmPairing()
+        server.confirmPairing(connectionId: state.pairing!.connectionId)
         waitUntil(8, "connected") { state.phones.first?.connected == true }
 
         // storages: internal + the SD card

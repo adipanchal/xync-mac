@@ -21,6 +21,8 @@ public struct XyncState: Equatable {
         public let code: String
         public var localConfirmed: Bool
         public var phoneConfirmed: Bool
+        /// Other devices that asked to pair while this code was on screen, and were refused (§4.8).
+        public var othersTried = 0
     }
 
     public var port: UInt16?
@@ -291,11 +293,22 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
         return QRPairing.verify(proof, secret: secret, transcript: transcript)
     }
 
-    func pairingStarted(_ c: PeerConnection) {
-        guard let h = c.peerHello, let k = c.keys else { return }
+    /// Puts `c`'s code on screen. False while another phone's code is showing (§4.8: one code at a time):
+    /// a newcomer never replaces the code the user is comparing, or a device on the network could swap
+    /// its own code in just as the user clicks Connect.
+    func pairingStarted(_ c: PeerConnection) -> Bool {
+        guard let h = c.peerHello, let k = c.keys else { return false }
+        if let p = state.pairing, p.connectionId != c.id, connection(p.connectionId)?.phase == .pairing {
+            state.pairing?.othersTried += 1
+            event("'\(h.name)' asked to pair while another code was showing; refused")
+            return false
+        }
         state.pairing = .init(connectionId: c.id, phoneName: h.name, code: k.code, localConfirmed: false, phoneConfirmed: false)
         publish()
+        return true
     }
+
+    private func connection(_ id: UUID) -> PeerConnection? { pending[id] ?? active.values.first { $0.id == id } }
 
     func pairingUpdated(_ c: PeerConnection) {
         guard state.pairing?.connectionId == c.id else { return }
@@ -416,20 +429,21 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
         }
     }
 
-    public func confirmPairing() {
+    /// Confirm the code the user looked at: `connectionId` is the prompt's (§4.8). Nothing happens if that
+    /// prompt is no longer the one on screen.
+    public func confirmPairing(connectionId: UUID) {
         Log.write("UI: Confirm pairing clicked")
         queue.async { [self] in
-            guard let p = state.pairing else { Log.write("confirm: no pairing prompt"); return }
-            Log.write("confirm: pending=\(pending[p.connectionId] != nil)")
-            (pending[p.connectionId] ?? active.values.first { $0.id == p.connectionId })?.confirmPairing()
+            guard let p = state.pairing, p.connectionId == connectionId else { Log.write("confirm: that code is no longer on screen"); return }
+            connection(p.connectionId)?.confirmPairing()
         }
     }
 
-    public func rejectPairing() {
+    public func rejectPairing(connectionId: UUID) {
         Log.write("UI: Reject pairing clicked")
         queue.async { [self] in
-            guard let p = state.pairing else { return }
-            (pending[p.connectionId] ?? active.values.first { $0.id == p.connectionId })?.rejectPairing()
+            guard let p = state.pairing, p.connectionId == connectionId else { return }
+            connection(p.connectionId)?.rejectPairing()
             state.pairing = nil
             publish()
         }
