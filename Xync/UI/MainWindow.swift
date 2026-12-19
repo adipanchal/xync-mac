@@ -43,7 +43,7 @@ struct MainWindow: View {
                 }
                 .onDisappear { NSApp.setActivationPolicy(.accessory) }
         } else {
-            pages
+            pages.id(model.state.selectionID)
         }
     }
 

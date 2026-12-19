@@ -60,6 +60,16 @@ public final class PhoneFilesFeature: XyncFeature {
 
     public init(files: FilesFeature) { self.files = files }
 
+    public func selectionChanged() {
+        for p in pulls.values { p.completion(PullError.phone("offline")) }
+        for e in edits { e.completion("offline") }
+        pulls = [:]
+        edits = []
+        listRequest = nil
+        state = PhoneFilesState()
+        publish()
+    }
+
     public func attach(to server: XyncServer) {
         self.server = server
         files.addPullHandler(.init(destination: { [weak self] pullId, relPath in self?.destination(pullId, relPath) },
@@ -71,9 +81,9 @@ public final class PhoneFilesFeature: XyncFeature {
 
     /// Show a folder ("" = top level).
     public func list(_ path: String) {
-        server?.queue.async { [self] in
+        server?.forSelection { [self] in
             state.path = path
-            guard let server, let phone = server.connectedPhones.first else {
+            guard let server, let phone = server.selectedConnected else {
                 state.error = "offline"; state.loading = false; publish(); return
             }
             let m = FsList(path: path)
@@ -90,13 +100,13 @@ public final class PhoneFilesFeature: XyncFeature {
         }
     }
 
-    public func refresh() { server?.queue.async { [self] in list(state.path) } }
+    public func refresh() { server?.forSelection { [self] in list(state.path) } }
 
     /// Copy a phone file or folder to `root` (the exact URL it should end up at). `completion` runs once
     /// every file arrived (nil) or something failed, on any thread.
-    public func pull(_ path: String, isDir: Bool, to root: URL, completion: @escaping (Error?) -> Void = { _ in }) {
-        server?.queue.async { [self] in
-            guard let server, let phone = server.connectedPhones.first else { completion(PullError.phone("offline")); return }
+    public func pull(_ path: String, isDir: Bool, to root: URL, selection: UUID? = nil, completion: @escaping (Error?) -> Void = { _ in }) {
+        server?.forSelection(selection, otherwise: { completion(PullError.phone("offline")) }) { [self] in
+            guard let server, let phone = server.selectedConnected else { completion(PullError.phone("offline")); return }
             let m = FsPull(path: path)
             pulls[m.id] = Pull(root: root, isDir: isDir, completion: completion)
             state.activePulls = pulls.count
@@ -128,22 +138,24 @@ public final class PhoneFilesFeature: XyncFeature {
     // MARK: changing files on the phone (UI, any thread). `completion` gets nil, or an fs.changed error /
     // "offline" / "timeout" / "disconnected", on the server's queue. Never queued: nothing happens later (§6.11).
 
-    public func makeFolder(_ path: String, completion: @escaping (String?) -> Void = { _ in }) {
-        edit(FsMkdir(path: path), "Creating folder…", timeout: 15, completion)
+    public var selection: UUID? { server?.displayedSelection }
+
+    public func makeFolder(_ path: String, selection: UUID? = nil, completion: @escaping (String?) -> Void = { _ in }) {
+        edit(FsMkdir(path: path), "Creating folder…", timeout: 15, selection: selection, completion)
     }
 
-    public func copy(_ paths: [String], to destDir: String, move: Bool, completion: @escaping (String?) -> Void = { _ in }) {
-        edit(FsCopy(paths: paths, destDir: destDir, move: move), move ? "Moving…" : "Copying on phone…", timeout: 600, completion)
+    public func copy(_ paths: [String], to destDir: String, move: Bool, selection: UUID? = nil, completion: @escaping (String?) -> Void = { _ in }) {
+        edit(FsCopy(paths: paths, destDir: destDir, move: move), move ? "Moving…" : "Copying on phone…", timeout: 600, selection: selection, completion)
     }
 
     /// Permanent: ask first.
-    public func delete(_ paths: [String], completion: @escaping (String?) -> Void = { _ in }) {
-        edit(FsDelete(paths: paths), "Deleting…", timeout: 600, completion)
+    public func delete(_ paths: [String], selection: UUID? = nil, completion: @escaping (String?) -> Void = { _ in }) {
+        edit(FsDelete(paths: paths), "Deleting…", timeout: 600, selection: selection, completion)
     }
 
-    private func edit(_ m: any XyncMessage, _ title: String, timeout: TimeInterval, _ completion: @escaping (String?) -> Void) {
-        server?.queue.async { [self] in
-            guard let server, let phone = server.connectedPhones.first else { completion("offline"); return }
+    private func edit(_ m: any XyncMessage, _ title: String, timeout: TimeInterval, selection: UUID? = nil, _ completion: @escaping (String?) -> Void) {
+        server?.forSelection(selection, otherwise: { completion("offline") }) { [self] in
+            guard let server, let phone = server.selectedConnected else { completion("offline"); return }
             edits.append(Edit(id: m.id, title: title, completion: completion))
             state.edits = edits.map(\.title)
             publish()
@@ -170,6 +182,7 @@ public final class PhoneFilesFeature: XyncFeature {
     // MARK: phone -> Mac
 
     public func handle(_ message: any XyncMessage, payload: Data, from deviceId: String) -> FeatureResult {
+        guard server?.selectedDeviceId == deviceId else { return .notMine }
         switch message {
         case let l as FsListing:
             guard l.refId == listRequest else { return .handled(nil) } // an older request: ignore

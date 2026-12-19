@@ -68,9 +68,9 @@ struct MessagesPane: View {
 
             Group {
                 if composingNew {
-                    NewMessageView(number: composeNumber, cancel: { composingNew = false }, openExisting: openExisting).id(composeNumber)
+                    NewMessageView(selection: model.state.selectionID, number: composeNumber, cancel: { composingNew = false }, openExisting: openExisting).id(composeNumber)
                 } else if let id = selection, let t = sms.threads.first(where: { $0.threadId == id }) {
-                    ChatView(thread: t, draft: carriedDraft).id(id)
+                    ChatView(selection: model.state.selectionID, thread: t, draft: carriedDraft).id(id)
                 } else {
                     Text(sms.threads.isEmpty ? "" : "Choose a conversation").foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -237,6 +237,7 @@ private struct ChatView: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.controlActiveState) private var windowState
     @EnvironmentObject var photos: ContactPhotos
+    let selection: UUID
     let thread: SmsThread
     @State var draft = ""
 
@@ -248,7 +249,7 @@ private struct ChatView: View {
         let address = thread.addresses.first ?? ""
         let name = contact?.name ?? thread.contactName
         Transcript(messages: messages, loading: sms.loadingThread == thread.threadId,
-                   loadEarlier: sms.hasMore[thread.threadId] == true ? { model.sms.loadMessages(thread.threadId, older: true) } : nil)
+                   loadEarlier: sms.hasMore[thread.threadId] == true ? { model.sms.loadMessages(thread.threadId, older: true, selection: selection) } : nil)
             .softHeaderBar {
                 VStack(spacing: -6) {
                     PersonAvatar(name: name, size: 42, photo: contact.flatMap { photos.small[$0.contactId] }, business: isBusinessSender(address))
@@ -263,19 +264,19 @@ private struct ChatView: View {
                 .allowsHitTesting(false)
             }
             .softFooterBar { Composer(text: $draft, send: send) }
-            .onAppear { model.sms.loadMessages(thread.threadId) }
+            .onAppear { model.sms.loadMessages(thread.threadId, selection: selection) }
             .task(id: contact?.contactId) {
                 if let c = contact, c.hasPhoto == true { model.phoneBook.requestPhotos([c.contactId], large: false) }
             }
             // messages on screen in the active window = read, on the phone too
             .onChange(of: thread.unreadCount > 0 && !messages.isEmpty && windowState != .inactive, initial: true) { _, reading in
-                if reading { model.sms.markRead(thread.threadId) }
+                if reading { model.sms.markRead(thread.threadId, selection: selection) }
             }
     }
 
     private func send(_ text: String) {
         guard let address = thread.addresses.first else { return }
-        model.sms.send(to: address, body: text, threadId: thread.threadId)
+        model.sms.send(to: address, body: text, threadId: thread.threadId, selection: selection)
     }
 }
 
@@ -526,6 +527,7 @@ extension View {
 private struct NewMessageView: View {
     @EnvironmentObject var model: AppModel
     /// Filled in when it was opened for someone.
+    let selection: UUID
     let number: String
     let cancel: () -> Void
     /// Opens the conversation with this number (and puts the text typed so far in it); false if there is none.
@@ -570,7 +572,7 @@ private struct NewMessageView: View {
             }
             .softFooterBar {
                 Composer(text: $draft, focusOnAppear: !number.isEmpty, canSend: to != nil) { text in
-                    if let to { model.sms.send(to: to.number, body: text, threadId: nil) }
+                    if let to { model.sms.send(to: to.number, body: text, threadId: nil, selection: selection) }
                 }
             }
             .onAppear {

@@ -31,13 +31,17 @@ public final class WallpaperFeature: XyncFeature {
     public init(macImage: @escaping () -> URL? = WallpaperFeature.desktopImage) { self.macImage = macImage }
     deinit { timer?.cancel() }
 
+    public func selectionChanged() {
+        pending.removeAll()
+    }
+
     public func attach(to server: XyncServer) {
         self.server = server
         // macOS doesn't announce a new desktop picture, so look now and then while a phone is connected.
         let t = DispatchSource.makeTimerSource(queue: server.queue)
         t.schedule(deadline: .now() + 10, repeating: 10, leeway: .seconds(2))
         t.setEventHandler { [weak self] in
-            guard let self, let phones = self.server?.connectedPhones, !phones.isEmpty else { return }
+            guard let self, self.server?.selectedConnected != nil else { return }
             sendMac(to: nil)
         }
         t.resume()
@@ -55,14 +59,15 @@ public final class WallpaperFeature: XyncFeature {
     /// The desktop picture may have changed (any thread): send it now if it did.
     public func checkMacPicture() {
         server?.queue.async { [self] in
-            if !(server?.connectedPhones.isEmpty ?? true) { sendMac(to: nil) }
+            if server?.selectedConnected != nil { sendMac(to: nil) }
         }
     }
 
     struct MacPicture { let jpeg: Data, width: Int, height: Int }
 
-    /// To one phone, or (nil) to every connected phone if the picture changed since the last look.
+    /// Check the selection again after background image processing.
     private func sendMac(to deviceId: String?) {
+        guard let generation = server?.selectionID else { return }
         DispatchQueue.main.async { [self] in
             let url = macImage()
             worker.async { [self] in
@@ -77,10 +82,9 @@ public final class WallpaperFeature: XyncFeature {
                 guard deviceId != nil || changed else { return }
                 let p = macPicture
                 server?.queue.async { [weak self] in
-                    guard let server = self?.server else { return }
-                    for d in changed ? server.connectedPhones : [deviceId].compactMap({ $0 }) {
-                        server.send(WallpaperMac(width: p?.width, height: p?.height, payloadSize: p?.jpeg.count ?? 0), payload: p?.jpeg ?? Data(), to: d)
-                    }
+                    guard let server = self?.server, server.selectionID == generation,
+                          let d = server.selectedConnected, deviceId == nil || d == deviceId else { return }
+                    server.send(WallpaperMac(width: p?.width, height: p?.height, payloadSize: p?.jpeg.count ?? 0), payload: p?.jpeg ?? Data(), to: d)
                 }
             }
         }
@@ -111,9 +115,9 @@ public final class WallpaperFeature: XyncFeature {
 
     // MARK: - The phone's wallpaper
 
-    /// Ask every connected phone again (any thread).
+    /// Ask the selected phone again (any thread).
     public func refresh() {
-        server?.queue.async { [self] in for d in server?.connectedPhones ?? [] { request(d) } }
+        server?.forSelection { [self] in if let d = server?.selectedConnected { request(d) } }
     }
 
     private func request(_ deviceId: String) {
@@ -127,7 +131,7 @@ public final class WallpaperFeature: XyncFeature {
     public func handle(_ message: any XyncMessage, payload: Data, from deviceId: String) -> FeatureResult {
         if message is WallpaperChanged { request(deviceId); return .handled(nil) }
         guard let w = message as? Wallpaper else { return .notMine }
-        guard pending.removeValue(forKey: w.refId) != nil else { return .handled(nil) }
+        guard pending[w.refId] == deviceId, pending.removeValue(forKey: w.refId) != nil else { return .handled(nil) }
         let jpeg = w.error == nil && !payload.isEmpty ? payload : nil
         Log.write("wallpaper: \(jpeg.map { "\($0.count) bytes" } ?? (w.error ?? "none")), screen \(w.screenWidth)x\(w.screenHeight)")
         onWallpaper?(PhoneWallpaper(deviceId: deviceId, jpeg: jpeg, screenWidth: w.screenWidth, screenHeight: w.screenHeight, error: w.error))

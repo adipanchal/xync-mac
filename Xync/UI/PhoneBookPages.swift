@@ -1116,6 +1116,8 @@ final class ContactPhotos: ObservableObject {
     @Published private(set) var small: [String: NSImage] = [:]
     @Published private(set) var large: [String: NSImage] = [:]
 
+    func reset() { small = [:]; large = [:] }
+
     func add(_ photos: [String: Data], large isLarge: Bool) {
         var images: [String: NSImage] = [:]
         for (id, data) in photos { if let i = NSImage(data: data) { images[id] = i } }

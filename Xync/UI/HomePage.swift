@@ -43,9 +43,10 @@ struct HomePage: View {
         .overlay { if dropping { DropHint(phone: model.phoneName) } }
         .animation(.easeOut(duration: 0.15), value: dropping)
         .onDrop(of: paired ? [.fileURL] : [], isTargeted: $dropping) { providers in
+            let selection = model.state.selectionID
             for p in providers {
                 _ = p.loadObject(ofClass: URL.self) { url, _ in
-                    if let url { DispatchQueue.main.async { model.files.send([url]) } }
+                    if let url { DispatchQueue.main.async { model.files.send([url], selection: selection) } }
                 }
             }
             return true

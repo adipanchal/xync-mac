@@ -39,12 +39,23 @@ public final class PhoneBookFeature: XyncFeature {
 
     public init() {}
 
+    public func selectionChanged() {
+        pending.removeAll()
+        state = PhoneBookState()
+        contactsBuffer = []
+        photosAsked = []
+        photosReceived = []
+        photoQueue = [false: [], true: []]
+        missedSeen = 0
+        publish()
+    }
+
     public func attach(to server: XyncServer) { self.server = server }
 
     // MARK: UI (any thread)
 
     public func refreshRecents(older: Bool = false) {
-        server?.queue.async { [self] in
+        server?.forSelection { [self] in
             let before = older ? state.recents.last?.date : nil
             request(CallsLogGet(limit: 50, before: before), .recents(older: older)) {
                 $0.loadingRecents = true; $0.recentsError = nil
@@ -56,9 +67,9 @@ public final class PhoneBookFeature: XyncFeature {
 
     /// The user is looking at the recent calls: missed calls count as seen on the phone too.
     public func markCallsSeen() {
-        server?.queue.async { [self] in
+        server?.forSelection { [self] in
             guard let newest = state.recents.first(where: { $0.kind == "missed" })?.date, newest > missedSeen,
-                  let phone = server?.connectedPhones.first ?? server?.pairing.phones.last?.deviceId else { return }
+                  let phone = server?.selectedDeviceId else { return }
             missedSeen = newest
             server?.sendAction(CallsRead(upTo: newest), to: phone)
         }
@@ -70,7 +81,7 @@ public final class PhoneBookFeature: XyncFeature {
     }
 
     public func refreshContacts() {
-        server?.queue.async { [self] in
+        server?.forSelection { [self] in
             guard !state.loadingContacts else { return }
             contactsBuffer = []
             photosAsked = []; photosReceived = [] // photos may have changed: fetch again as rows show up
@@ -81,7 +92,7 @@ public final class PhoneBookFeature: XyncFeature {
     /// Fetch photos for these contacts (only those with `hasPhoto`), batched: small ones 30 per request,
     /// large ones 5. Each photo is asked for once; repeated calls are cheap.
     public func requestPhotos(_ ids: [String], large: Bool) {
-        server?.queue.async { [self] in
+        server?.forSelection { [self] in
             let fresh = ids.filter { photosAsked.insert((large ? "l:" : "s:") + $0).inserted }
             guard !fresh.isEmpty else { return }
             photoQueue[large, default: []] += fresh
@@ -93,7 +104,7 @@ public final class PhoneBookFeature: XyncFeature {
 
     private func flushPhotos() {
         photoFlushScheduled = false
-        guard let server, let phone = server.connectedPhones.first else {
+        guard let server, let phone = server.selectedConnected else {
             for (large, ids) in photoQueue { for id in ids { photosAsked.remove((large ? "l:" : "s:") + id) } }
             photoQueue = [false: [], true: []]
             return
@@ -127,7 +138,7 @@ public final class PhoneBookFeature: XyncFeature {
 
     private func request(_ m: any XyncMessage, _ r: Request, mark: (inout PhoneBookState) -> Void,
                          fail: @escaping (inout PhoneBookState, String) -> Void) {
-        guard let server, let phone = server.connectedPhones.first else {
+        guard let server, let phone = server.selectedConnected else {
             fail(&state, "Phone not connected")
             publish(); return
         }
@@ -145,6 +156,7 @@ public final class PhoneBookFeature: XyncFeature {
     // MARK: phone -> Mac
 
     public func handle(_ message: any XyncMessage, payload: Data, from deviceId: String) -> FeatureResult {
+        guard server?.selectedDeviceId == deviceId else { return .notMine }
         switch message {
         case let l as CallsLog:
             guard case let .recents(older)? = pending.removeValue(forKey: l.refId) else { return .handled(nil) }

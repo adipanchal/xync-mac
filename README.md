@@ -37,7 +37,7 @@ First launch:
 **Tests**: `scripts/test.sh` (protocol checks, Python reference, Mac XCTest).
 With xync-android checked out next to this repo, `scripts/test-all.sh` runs both apps' tests.
 
-**Logs**: `~/Library/Logs/Xync/xync.log`.
+**Debug builds log to** `~/Library/Logs/Xync/xync.log`.
 
 ## Trial and license
 
@@ -45,7 +45,7 @@ Xync is open source (GPL-3.0, see [LICENSE](LICENSE)). **A copy you build from s
 no trial, no key; Settings shows "Built from Source". It doesn't update itself (Sparkle is off, or it
 would replace it with the official build): to update, pull the latest source and build again.
 
-The official download (built by `scripts/release.sh` / `scripts/make-dmg.sh`, which compile with
+The official download (built by `scripts/release.sh`, which compiles with
 `XYNC_OFFICIAL`) is free for 14 days from its first launch, then needs a lifetime license key from
 [Dodo Payments](https://dodopayments.com). The Android app is free. Without a trial or a license
 the Mac turns the phone away with `error {code:"unlicensed"}` (PROTOCOL.md §4.13) and shows
@@ -53,22 +53,27 @@ the Mac turns the phone away with `error {code:"unlicensed"}` (PROTOCOL.md §4.1
 
 - **Code**: `XyncCore/License/` (status, Keychain storage, Dodo client, `LicenseManager`),
   `Xync/UI/LicenseViews.swift` (locked screen, Activate sheet), the License section in Settings.
-- **Before release**: put every Xync product's `product_id` (pdt_…, test and live) in
-  `LicenseConfig.productIds`. Dodo's public license endpoints accept a key from *any* Dodo store,
-  so this check is what stops other stores' keys. With it empty, release builds refuse every key.
-  Also set `LicenseConfig.buyURL` to the site's pricing once it has its own domain.
-- **Dodo products**: Xync is one product, a lifetime license. Turn on license keys (no expiry; the
-  activation limit is how many Macs one key works on) and set the return URL to the website's `?thanks` page.
+- **Live checkout**: `LicenseConfig.liveProductId` controls both the release app's **Buy Xync**
+  link and the product allowed during activation. Keep it in sync with `xync-web/src/config.ts`.
+  The app goes directly to Dodo's checkout. Buyers can paste the emailed key in Settings.
+  Website purchases return to the site's `?thanks` dialog.
+- **Dodo product**: one lifetime license with automatic keys, two Mac activations, and no expiry.
+  Verify that the live checkout opens before distributing the official build.
 - **Checks**: a key is activated once (`/licenses/activate`, named after the Mac), re-checked daily
   (`/licenses/validate`), and keeps working offline for 30 days. A refund or a disabled
   key locks it at the next check. Deactivate in Settings frees the activation.
-- **Storage**: one login-Keychain item (`com.theadidev.xync.mac.license`), in its attributes, so a
-  rebuilt app reads it without a password prompt, plus a copy in UserDefaults. Deleting the app or
-  its preferences doesn't restart the trial.
+- Xync stores the license in the protected value of the login Keychain item
+  `com.theadidev.xync.mac.license`. After verifying the saved value, it clears legacy copies
+  in preferences and Keychain attributes. macOS may request Keychain access after an update.
+  If the Keychain is unavailable, restore access and reopen Xync.
 - **Testing the trial in a debug build**: `defaults write com.theadidev.xync.mac XyncOfficialBuild -bool YES`
   makes it behave like the official build (`defaults delete … XyncOfficialBuild` undoes it).
-- **Debug builds** also accept keys from Dodo's test mode (they try live, then test), so a test
-  purchase activates them. `defaults write com.theadidev.xync.mac XyncTrialOffsetDays -int 15`
+- **Test checkout**: run `npm run dev` in `xync-web` and launch the debug app with the
+  argument `-XyncOfficialBuild YES` for that run. **Buy Xync** opens [local pricing](http://localhost:5173/#pricing).
+  Select **Test checkout**, simulate a successful payment, then use **Activate in Xync** or paste
+  the key into Settings. Debug builds use a separate Keychain item and accept only Xync's
+  `LicenseConfig.testProductIds` on Dodo's test server. Release builds ignore test licenses.
+- **Debug trial**: `defaults write com.theadidev.xync.mac XyncTrialOffsetDays -int 15`
   pretends 15 days have passed (not saved); `defaults delete … XyncTrialOffsetDays` undoes it.
   `open "xync://activate?key=…"` opens the Activate sheet with the key filled in.
 
@@ -77,17 +82,11 @@ the Mac turns the phone away with `error {code:"unlicensed"}` (PROTOCOL.md §4.1
 Xync is sold from the website, not the Mac App Store. Releases are universal builds (Apple
 silicon + Intel). Installed copies update themselves through [Sparkle](https://sparkle-project.org).
 
-**Signing.** For now there's no paid Apple Developer account, so releases are ad-hoc signed and
-**not notarized**. What users see:
-
-- **DMG from the website:** macOS blocks the first launch. The user opens System Settings →
-  Privacy & Security, clicks **Open Anyway** and confirms. The website should explain this.
-- **Sparkle updates:** Sparkle clears the quarantine flag on each update, so updates are never
-  blocked. They're verified with the EdDSA key instead.
-
-Once a **Developer ID Application** certificate is in the keychain, `release.sh` signs, notarizes
-and staples automatically. That also needs this one-time command:
+**Signing.** Set `XYNC_TEAM_ID` to the expected Apple team ID and install the matching
+Developer ID Application certificate. Configure notarization once with
 `xcrun notarytool store-credentials xync-notary --apple-id <apple id> --team-id <team id> --password <app-specific password>`.
+The release script verifies the exported app and the app mounted from the final installer.
+Use `scripts/make-dmg.sh` for a local ad hoc test build only.
 
 **Sparkle key.** The signing key is in the login Keychain (account `xync`). Its public half is
 `SUPublicEDKey` in `project.yml`. **Back up the private key**: without it, installed copies can

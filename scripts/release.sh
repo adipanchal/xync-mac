@@ -4,11 +4,8 @@
 # Output in build/release/: Xync-<version>.dmg and appcast.xml, both to attach to a GitHub release
 # tagged v<version> on adipanchal/xync-mac. The app's SUFeedURL reads the appcast of the latest release.
 #
-# Signing: with a "Developer ID Application" certificate in the keychain, the app and DMG are signed,
-# notarized and stapled (opens without warnings). Without one (for now: no paid Apple account), the
-# build is ad-hoc signed and NOT notarized: a downloaded DMG needs System Settings → Privacy & Security
-# → "Open Anyway" once. Sparkle updates clear the quarantine flag themselves, so they open normally.
-# XYNC_SIGN=adhoc forces the ad-hoc build even when a certificate is present.
+# Public releases require Developer ID, an explicit team and successful notarization.
+# Use make-dmg.sh for local development only.
 #
 # Before each release: raise CFBundleShortVersionString AND CFBundleVersion (Sparkle compares
 # CFBundleVersion) for Xync and XyncShare in project.yml, then run xcodegen.
@@ -31,18 +28,12 @@ sparkle=build/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin
 die() { echo "error: $*" >&2; exit 1; }
 
 # ------------------------------------------------------------------ preflight
-identity=""
-if [[ "${XYNC_SIGN:-}" != "adhoc" ]]; then
-  identity=$(security find-identity -v -p codesigning | grep -o '"Developer ID Application: [^"]*"' | head -1 | tr -d '"' || true)
-fi
-if [[ -n "$identity" ]]; then
-  team=$(sed -E 's/.*\(([A-Z0-9]{10})\)$/\1/' <<<"$identity")
-  echo "== signing as: $identity (notarized)"
-  xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null 2>&1 \
-    || die "notarytool profile \"$PROFILE\" missing or not working (xcrun notarytool store-credentials $PROFILE …)"
-else
-  echo "== no Developer ID certificate: ad-hoc signed, NOT notarized"
-fi
+team="${XYNC_TEAM_ID:-}"
+[[ "$team" =~ ^[A-Z0-9]{10}$ ]] || die "Set XYNC_TEAM_ID to the expected ten-character Apple team ID."
+identity=$(security find-identity -v -p codesigning | grep -F "($team)" | grep -o '"Developer ID Application: [^"]*"' | head -1 | tr -d '"' || true)
+[[ -n "$identity" ]] || die "No Developer ID Application identity for $team. Use scripts/make-dmg.sh for local builds."
+xcrun notarytool history --keychain-profile "$PROFILE" >/dev/null 2>&1 \
+  || die "notarytool profile $PROFILE missing or unavailable"
 
 if [[ ! -x "$sparkle/generate_appcast" ]]; then
   xcodebuild -project Xync.xcodeproj -scheme Xync -derivedDataPath build/DerivedData -resolvePackageDependencies >/dev/null
@@ -65,51 +56,39 @@ notarize() { # file
 }
 
 # ------------------------------------------------------------------ build the app + DMG
-if [[ -n "$identity" ]]; then
-  echo "== archiving (Release)"
-  if ! xcodebuild -project Xync.xcodeproj -scheme Xync -configuration Release \
-      -derivedDataPath build/DerivedData -archivePath "$out/Xync.xcarchive" archive \
-      CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$identity" DEVELOPMENT_TEAM="$team" \
-      ENABLE_HARDENED_RUNTIME=YES OTHER_CODE_SIGN_FLAGS=--timestamp \
-      SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) XYNC_OFFICIAL' >"$out/archive.log" 2>&1; then
-    grep -E "error:" "$out/archive.log" | head -20; die "archive failed (log: $out/archive.log)"
-  fi
-  cat >"$out/ExportOptions.plist" <<EOF
+echo "== archiving (Release)"
+if ! xcodebuild -project Xync.xcodeproj -scheme Xync -configuration Release \
+    -derivedDataPath build/DerivedData -archivePath "$out/Xync.xcarchive" archive \
+    CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$identity" DEVELOPMENT_TEAM="$team" \
+    ENABLE_HARDENED_RUNTIME=YES CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO OTHER_CODE_SIGN_FLAGS=--timestamp \
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) XYNC_OFFICIAL' >"$out/archive.log" 2>&1; then
+  grep -E "error:" "$out/archive.log" | head -20; die "archive failed (log: $out/archive.log)"
+fi
+cat >"$out/ExportOptions.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>method</key><string>developer-id</string>
-  <key>teamID</key><string>$team</string>
-  <key>signingStyle</key><string>manual</string>
-  <key>signingCertificate</key><string>Developer ID Application</string>
+<key>method</key><string>developer-id</string>
+<key>teamID</key><string>$team</string>
+<key>signingStyle</key><string>manual</string>
+<key>signingCertificate</key><string>Developer ID Application</string>
 </dict>
 </plist>
 EOF
-  echo "== exporting (Developer ID)"
-  if ! xcodebuild -exportArchive -archivePath "$out/Xync.xcarchive" -exportOptionsPlist "$out/ExportOptions.plist" \
-      -exportPath "$out/export" >"$out/export.log" 2>&1; then
-    tail -20 "$out/export.log"; die "export failed (log: $out/export.log)"
-  fi
-  app="$out/export/Xync.app"
-
-  # Every piece of code inside must carry our team and the hardened runtime, or notarization fails.
-  codesign --verify --deep --strict "$app"
-  while IFS= read -r f; do
-    info=$(codesign -dv "$f" 2>&1) || continue
-    grep -q "TeamIdentifier=$team" <<<"$info" || die "not signed by $team: $f"
-    grep -q "flags=.*runtime" <<<"$info" || die "no hardened runtime: $f"
-  done < <(find "$app" -type f -perm -u+x; find "$app" -name "*.framework" -o -name "*.appex" -o -name "*.xpc" -o -name "*.app")
-
-  ditto -c -k --keepParent "$app" "$out/Xync.zip"
-  notarize "$out/Xync.zip"
-  xcrun stapler staple -q "$app"
-  rm "$out/Xync.zip"
-  scripts/make-dmg.sh --app "$app"
-else
-  scripts/make-dmg.sh # Release build, universal, ad-hoc signed
-  app=build/DerivedData/Build/Products/Release/Xync.app
+echo "== exporting (Developer ID)"
+if ! xcodebuild -exportArchive -archivePath "$out/Xync.xcarchive" -exportOptionsPlist "$out/ExportOptions.plist" \
+    -exportPath "$out/export" >"$out/export.log" 2>&1; then
+  tail -20 "$out/export.log"; die "export failed (log: $out/export.log)"
 fi
+app="$out/export/Xync.app"
+
+scripts/verify-distribution.sh "$app" "$team"
+ditto -c -k --keepParent "$app" "$out/Xync.zip"
+notarize "$out/Xync.zip"
+xcrun stapler staple -q "$app"
+rm "$out/Xync.zip"
+scripts/make-dmg.sh --app "$app"
 
 version=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$app/Contents/Info.plist")
 build=$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$app/Contents/Info.plist")
@@ -119,13 +98,20 @@ echo "== Xync $version ($build), $archs"
 
 dmg="$out/Xync-$version.dmg"
 mv "build/Xync-$version.dmg" "$dmg"
-if [[ -n "$identity" ]]; then
-  codesign --sign "$identity" --timestamp "$dmg"
-  notarize "$dmg"
-  xcrun stapler staple -q "$dmg"
-  spctl --assess --type execute "$app" || die "Gatekeeper rejects the app"
-  spctl --assess --type open --context context:primary-signature "$dmg" || die "Gatekeeper rejects the DMG"
-fi
+codesign --sign "$identity" --timestamp "$dmg"
+notarize "$dmg"
+xcrun stapler staple -q "$dmg"
+xcrun stapler validate "$dmg"
+mount=$(mktemp -d)
+trap 'hdiutil detach "$mount" >/dev/null || true; rmdir "$mount" || true' EXIT
+hdiutil attach "$dmg" -mountpoint "$mount" -readonly -nobrowse >/dev/null
+scripts/verify-distribution.sh "$mount/Xync.app" "$team"
+xcrun stapler validate "$mount/Xync.app"
+hdiutil detach "$mount" >/dev/null
+rmdir "$mount"
+trap - EXIT
+spctl --assess --type execute "$app" || die "Gatekeeper rejects the app"
+spctl --assess --type open --context context:primary-signature "$dmg" || die "Gatekeeper rejects the DMG"
 
 # ------------------------------------------------------------------ Sparkle appcast
 echo "== appcast"
@@ -140,7 +126,7 @@ grep -q "sparkle:edSignature" "$out/appcast.xml" || die "appcast has no EdDSA si
 
 cat <<EOF
 
-Done: Xync $version ($build)$([[ -n "$identity" ]] && echo ", signed, notarized and stapled" || echo ", ad-hoc signed (not notarized)").
+Done: Xync $version ($build), signed, notarized and stapled.
   $dmg
   $out/appcast.xml
 

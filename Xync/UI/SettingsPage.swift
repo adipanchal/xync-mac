@@ -32,6 +32,7 @@ struct SettingsPage: View {
                 if let main {
                     ForEach(s.phones.filter { $0.id != main.id }) { phone in
                         LabeledContent {
+                            Button("Use This Phone") { model.server.selectPhone(phone.id) }
                             DisconnectButton(phone: phone)
                             Button("Remove…") { forget = phone }
                         } label: {

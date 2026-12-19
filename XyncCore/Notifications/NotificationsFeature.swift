@@ -98,6 +98,24 @@ public final class NotificationsFeature: XyncFeature {
         set { defaults.set(newValue, forKey: "seenApps") }
     }
 
+    public var handlesAllPhones: Bool { true }
+
+    public func forgot(_ deviceId: String) {
+        guard let old = items.removeValue(forKey: deviceId) else { return }
+        let ids = old.keys.map { id(deviceId, $0) }
+        withIcon.subtract(ids)
+        presenter.remove(ids: ids)
+        publish()
+    }
+
+    public func selectionChanged() {
+        appsBuffer = []
+        phoneApps = [:]
+        appsLoaded = false
+        appsRequest = nil
+        publish()
+    }
+
     public func attach(to server: XyncServer) {
         self.server = server
         presenter.onReply = { [weak self] id, text in server.queue.async { self?.userReplied(id, text) } }
@@ -185,7 +203,7 @@ public final class NotificationsFeature: XyncFeature {
     // MARK: Mac -> phone
 
     private func userReplied(_ nid: String, _ text: String) {
-        guard let (deviceId, key) = parse(nid), !text.isEmpty else { return }
+        guard let (deviceId, key) = parse(nid), items[deviceId]?[key]?.canReply == true, !text.isEmpty else { return }
         Log.write("UI: reply to \(key.suffix(24))")
         server?.sendAction(NotifReply(key: key, text: text), to: deviceId)
     }
@@ -244,7 +262,7 @@ public final class NotificationsFeature: XyncFeature {
     public func refreshApps() {
         server?.queue.async { [self] in
             defer { publish() } // also drops apps that are no longer recent
-            guard !appsLoaded, appsRequest == nil, let phone = server?.connectedPhones.first else { return }
+            guard !appsLoaded, appsRequest == nil, let phone = server?.selectedConnected else { return }
             appsBuffer = []
             requestApps(offset: 0, from: phone)
         }

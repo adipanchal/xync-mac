@@ -90,9 +90,10 @@ struct MenuView: View {
         }
         .onDrop(of: [.fileURL], isTargeted: $dropping) { providers in
             guard !s.phones.isEmpty else { return false }
+            let selection = model.state.selectionID
             for p in providers {
                 _ = p.loadObject(ofClass: URL.self) { url, _ in
-                    if let url { DispatchQueue.main.async { model.files.send([url]) } }
+                    if let url { DispatchQueue.main.async { model.files.send([url], selection: selection) } }
                 }
             }
             return true

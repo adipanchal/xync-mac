@@ -25,9 +25,15 @@ public final class CallsFeature: XyncFeature {
 
     public init() {}
 
+    public func selectionChanged() {
+        deviceId = nil
+        server?.mutateState { $0.call = nil; $0.callError = nil }
+    }
+
     public func attach(to server: XyncServer) { self.server = server }
 
     public func handle(_ message: any XyncMessage, payload: Data, from deviceId: String) -> FeatureResult {
+        guard server?.selectedDeviceId == deviceId else { return .notMine }
         guard let c = message as? CallState else { return .notMine }
         apply(state: c.state, number: c.number, name: c.contactName, muted: c.muted == true, from: deviceId)
         return .handled(nil)
@@ -59,7 +65,6 @@ public final class CallsFeature: XyncFeature {
     /// Mute / unmute the phone's microphone. The button flips at once; the phone's call.state confirms it
     /// (and a refusal flips it back, see actionCompleted).
     public func setMuted(_ on: Bool) {
-        server?.mutateState { s in if s.call?.state == .active { s.call?.muted = on } }
         act(CallAction(action: on ? "mute" : "unmute"))
     }
 
@@ -70,8 +75,14 @@ public final class CallsFeature: XyncFeature {
     }
 
     private func act(_ m: any XyncMessage) {
-        server?.queue.async { [self] in
-            guard let server, let phone = deviceId ?? server.connectedPhones.first ?? server.pairing.phones.last?.deviceId else { return }
+        server?.forSelection { [self] in
+            guard let server, let phone = server.selectedDeviceId else { return }
+            if let command = m as? CallAction {
+                guard deviceId == phone, phone == server.selectedConnected else { return }
+                if ["mute", "unmute"].contains(command.action) {
+                    server.mutateState { s in if s.call?.state == .active { s.call?.muted = command.action == "mute" } }
+                }
+            }
             server.sendAction(m, to: phone)
         }
     }

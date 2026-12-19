@@ -249,13 +249,12 @@ private struct MirrorBarView: View {
 struct MirrorOverlay: View {
     let info: MirrorInfo
     let phone: String
-    /// The phone may start without asking (one-time grant, §6.9), so the instructions wait a moment.
     @State private var waiting = false
     var body: some View {
         let text: String? = switch info.status {
         case .idle: nil
-        case .requesting: waiting ? "Allow mirroring on \(phone)…\nTap \"Start now\" on the phone." : "Starting…"
-        case .streaming: info.canControl ? nil : "Clicks won't reach the phone: turn on \"Xync: copy to Mac\" in its Accessibility settings."
+        case .requesting: waiting ? "Allow mirroring on \(phone)…\nTap the Xync notification and approve screen sharing." : "Starting…"
+        case .streaming: info.canControl ? nil : "View only. Check remote control and Accessibility on the phone."
         case .ended(let why): why
         }
         if let text {

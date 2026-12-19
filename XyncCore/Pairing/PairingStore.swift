@@ -5,6 +5,7 @@ public struct PairedPhone: Codable, Equatable, Identifiable, Sendable {
     public let identityPub: String
     public var name: String
     public let platform: String
+    var epoch: UUID?
     public var id: String { deviceId }
 }
 
@@ -25,9 +26,24 @@ public final class PairingStore {
         phones.first { $0.deviceId == deviceId && $0.identityPub == identityPub }
     }
 
+    var selectedId: String? {
+        get {
+            let stored = defaults.string(forKey: "selectedPhone")
+            return phones.first { $0.deviceId == stored }?.deviceId ?? phones.last?.deviceId
+        }
+        set { defaults.set(newValue, forKey: "selectedPhone") }
+    }
+
+    func updateName(_ hello: Hello) {
+        guard let index = phones.firstIndex(where: { $0.deviceId == hello.deviceId && $0.identityPub == hello.identityPub }),
+              phones[index].name != hello.name else { return }
+        phones[index].name = hello.name
+        persist()
+    }
+
     public func save(_ hello: Hello) {
         phones.removeAll { $0.deviceId == hello.deviceId }
-        phones.append(PairedPhone(deviceId: hello.deviceId, identityPub: hello.identityPub, name: hello.name, platform: hello.platform))
+        phones.append(PairedPhone(deviceId: hello.deviceId, identityPub: hello.identityPub, name: hello.name, platform: hello.platform, epoch: UUID()))
         persist()
     }
 

@@ -250,3 +250,135 @@ final class ConnectionInteropTests: XCTestCase {
         waitUntil(35, "back by itself") { state.phones.first?.connected == true }
     }
 }
+
+final class SecurityBoundaryTests: XCTestCase {
+    private let suite = "xync-tests-" + UUID().uuidString
+    private lazy var defaults = UserDefaults(suiteName: suite)!
+    private lazy var pairing = PairingStore(defaults: defaults)
+    private lazy var server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: pairing)
+
+    override func tearDown() {
+        server.stop()
+        defaults.removePersistentDomain(forName: suite)
+        super.tearDown()
+    }
+
+    private func phone(_ id: String) -> Hello {
+        Hello(deviceId: id, name: id, platform: "android", protocolVersion: protocolVersion, identityPub: "key-" + id, ephemeralPub: "")
+    }
+
+    func testUnauthenticatedNameAndForgottenRetry() {
+        pairing.save(phone("a"))
+        server.queue.sync {
+            var hello = phone("a")
+            hello.name = "other"
+            _ = server.classify(hello)
+            XCTAssertEqual(pairing.phones.first?.name, "a")
+            server.sendAction(SmsSend(address: "100", body: "old"), to: "a")
+            XCTAssertEqual(server.queue(for: "a").forResend().count, 1)
+        }
+        server.forget(deviceId: "a")
+        server.queue.sync {
+            server.sendAction(SmsSend(address: "100", body: "late"), to: "a")
+            pairing.save(phone("a"))
+            XCTAssertTrue(server.queue(for: "a").forResend().isEmpty)
+        }
+    }
+
+    func testSameThreadOnTwoPhonesAndStaleSelection() {
+        pairing.save(phone("a"))
+        pairing.save(phone("b"))
+        let sms = SmsFeature()
+        let before = server.displayedSelection
+        server.register(sms)
+        let updated = expectation(description: "isolated thread")
+        server.onState = { state in
+            guard let thread = state.sms.threads.first else { return }
+            XCTAssertEqual(thread.addresses, ["b"])
+            XCTAssertEqual(thread.snippet, "from b")
+            updated.fulfill()
+        }
+        server.queue.sync {
+            for id in ["b", "a"] {
+                let msg = SmsMessage(msgId: id, threadId: "7", address: id, body: "from " + id, date: 1, box: "inbox", read: false)
+                _ = sms.handle(SmsReceived(message: msg), payload: Data(), from: id)
+            }
+        }
+        wait(for: [updated], timeout: 2)
+        server.selectPhone("a")
+        server.forSelection(before) { XCTFail("old UI selection reached another phone") }
+        sms.send(to: "b", body: "stale reply", threadId: "7", selection: before)
+        server.queue.sync {
+            XCTAssertEqual(server.selectedDeviceId, "a")
+            XCTAssertTrue(server.queue(for: "a").forResend().isEmpty)
+            XCTAssertTrue(server.queue(for: "b").forResend().isEmpty)
+        }
+    }
+
+    func testDisabledClipboardAndNewPhoneHaveNoPreviousMetadata() {
+        pairing.save(phone("a"))
+        pairing.save(phone("b"))
+        let pb = FakePasteboard()
+        let clipboard = ClipboardSync(pasteboard: pb, defaults: defaults)
+        server.register(clipboard)
+        server.queue.sync {
+            pb.userCopies("private")
+            clipboard.poll()
+            XCTAssertNotNil(server.snapshot(for: "b").clipboard)
+            XCTAssertNil(server.snapshot(for: "a").clipboard)
+        }
+        clipboard.setEnabled(false)
+        server.queue.sync { XCTAssertNil(server.snapshot(for: "b").clipboard) }
+        clipboard.setEnabled(true)
+        server.queue.sync {
+            XCTAssertNil(server.snapshot(for: "b").clipboard)
+            pb.userCopies("second")
+            clipboard.poll()
+        }
+        server.selectPhone("a")
+        server.queue.sync { XCTAssertNil(server.snapshot(for: "a").clipboard) }
+    }
+
+    func testQRReservedBeforePairConfirmation() throws {
+        let shown = expectation(description: "QR displayed")
+        var qr: String?
+        server.onState = { s in
+            if qr == nil, let uri = s.pairingQR { qr = uri; shown.fulfill() }
+        }
+        server.startPairingMode()
+        wait(for: [shown], timeout: 2)
+        let encoded = try XCTUnwrap(URLComponents(string: try XCTUnwrap(qr))?.queryItems?.first { $0.name == "s" }?.value)
+        let secret = try XCTUnwrap(Data(base64Encoded: encoded.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/") + "=="))
+        let transcript = Data("synthetic".utf8)
+        let proof = QRPairing.proof(secret: secret, transcript: transcript)
+        server.queue.sync {
+            XCTAssertTrue(server.checkQRProof(proof, transcript: transcript, connectionId: UUID()))
+            XCTAssertFalse(server.checkQRProof(proof, transcript: transcript, connectionId: UUID()))
+        }
+        server.cancelPairingMode()
+    }
+
+    func testWrongOwnerAndSizeCannotGrowPartial() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let files = FilesFeature(directory: tmp)
+        let id = newId()
+        let offer = FileOffer(fileId: id, name: "one", size: 1, mime: "text/plain")
+        func ack(_ m: any XyncMessage, _ from: String, _ data: Data = Data()) -> Bool {
+            guard case .handled(let a?) = files.handle(m, payload: data, from: from) else { return false }
+            return a.ok
+        }
+        server.queue.sync {
+            files.attach(to: server)
+            XCTAssertTrue(ack(offer, "a"))
+            XCTAssertFalse(ack(offer, "b"))
+            let chunk = FileChunk(fileId: id, offset: 0, payloadSize: 1)
+            XCTAssertFalse(ack(chunk, "b", Data([1])))
+            XCTAssertFalse(ack(FileChunk(fileId: id, offset: 0, payloadSize: 2), "a", Data([1, 2])))
+            XCTAssertTrue(ack(chunk, "a", Data([42])))
+            XCTAssertFalse(ack(FileChunk(fileId: id, offset: 1, payloadSize: 1), "a", Data([2])))
+            files.forgot("a")
+        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tmp.appendingPathComponent(".incoming").path), [])
+    }
+}

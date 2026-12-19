@@ -45,6 +45,13 @@ public final class PlayerFeature: XyncFeature {
 
     public init() {}
 
+    public func selectionChanged() {
+        volumeTimer?.cancel()
+        pendingVolume = nil
+        art = [:]
+        set(nil, confirmed: true)
+    }
+
     public func attach(to server: XyncServer) { self.server = server }
 
     /// A new session: the phone sends its state and artwork again.
@@ -81,7 +88,7 @@ public final class PlayerFeature: XyncFeature {
     public func play() { control("play") { $0.playing = true; $0.since = Date() } }
     public func pause() { control("pause") { $0.positionMs = $0.position(); $0.playing = false; $0.since = Date() } }
     public func togglePlay() {
-        server?.queue.async { [self] in if shown?.playing == true { pause() } else { play() } }
+        server?.forSelection { [self] in if shown?.playing == true { pause() } else { play() } }
     }
     public func next() { control("next") { _ in } }
     public func previous() { control("previous") { _ in } }
@@ -90,7 +97,7 @@ public final class PlayerFeature: XyncFeature {
     /// Sends at most one volume change per 150 ms while a slider moves; the last value always goes out.
     public func setVolume(_ v: Int) {
         let v = min(100, max(0, v))
-        server?.queue.async { [self] in
+        server?.forSelection { [self] in
             guard var p = shown else { return }
             p.volume = v
             set(p, confirmed: false)
@@ -108,7 +115,7 @@ public final class PlayerFeature: XyncFeature {
     private var pendingVolume: Int?
 
     private func control(_ action: String, positionMs: Int64? = nil, guess: @escaping (inout NowPlaying) -> Void) {
-        server?.queue.async { [self] in
+        server?.forSelection { [self] in
             guard var p = shown else { return }
             guess(&p)
             set(p, confirmed: false)
@@ -123,6 +130,6 @@ public final class PlayerFeature: XyncFeature {
     public func actionCompleted(_ message: any XyncMessage, ok: Bool, error: String?, deviceId: String) {
         guard !ok, let m = message as? PlayerControl else { return }
         Log.write("player \(m.action) refused: \(error ?? "?")")
-        server?.queue.async { [self] in set(confirmed, confirmed: true) } // take back the guess
+        server?.forSelection { [self] in set(confirmed, confirmed: true) } // take back the guess
     }
 }

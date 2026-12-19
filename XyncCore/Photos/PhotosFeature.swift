@@ -74,6 +74,23 @@ public final class PhotosFeature: XyncFeature {
 
     public init(files: FilesFeature) { self.files = files }
 
+    public func selectionChanged() {
+        for p in pulls.values { p.completion(.failure(PullError.phone("offline"))) }
+        pulls = [:]
+        lib = PhotosLibrary()
+        listRequest = nil
+        reloadBuffer = []
+        reloadTarget = 0
+        albumsRequest = nil
+        active = false
+        stale = false
+        asked = []
+        queue = [false: [], true: []]
+        inFlight = [:]
+        missing = []
+        publish()
+    }
+
     public func attach(to server: XyncServer) {
         self.server = server
         files.addPullHandler(.init(destination: { [weak self] pullId, relPath in self?.destination(pullId, relPath) },
@@ -84,7 +101,7 @@ public final class PhotosFeature: XyncFeature {
 
     /// The Photos page appeared (true) or went away. While it's shown, phone changes reload it.
     public func setActive(_ on: Bool) {
-        server?.queue.async { [self] in
+        server?.forSelection { [self] in
             active = on
             guard on else { return }
             if !lib.loaded || stale || lib.error != nil { stale = false; reload(); requestAlbums() }
@@ -93,7 +110,7 @@ public final class PhotosFeature: XyncFeature {
 
     /// Show an album and/or only videos, from the newest item.
     public func show(_ filter: PhotosFilter) {
-        server?.queue.async { [self] in
+        server?.forSelection { [self] in
             guard filter != lib.filter || !lib.loaded else { return }
             lib.filter = filter
             lib.items = []; lib.total = 0; lib.hasMore = false; lib.loaded = false
@@ -103,19 +120,19 @@ public final class PhotosFeature: XyncFeature {
 
     /// The next page, when the grid scrolls near the end.
     public func loadMore() {
-        server?.queue.async { [self] in
+        server?.forSelection { [self] in
             guard lib.hasMore, listRequest == nil, lib.error == nil else { return }
             request(offset: lib.items.count, limit: Self.pageSize, reload: false)
         }
     }
 
     /// Reload what's shown (as many items as are loaded now), and the albums.
-    public func refresh() { server?.queue.async { [self] in missing = []; reload(); requestAlbums() } }
+    public func refresh() { server?.forSelection { [self] in missing = []; reload(); requestAlbums() } }
 
     /// Fetch thumbnails. The most recently asked are fetched first; older queued ones are dropped
     /// (a cell that scrolled away asks again when it comes back).
     public func requestThumbs(_ ids: [String], large: Bool = false) {
-        server?.queue.async { [self] in
+        server?.forSelection { [self] in
             let p = large ? "l:" : "g:"
             for id in ids where !missing.contains(id) && asked.insert(p + id).inserted { queue[large, default: []].append(id) }
             let cap = large ? Self.maxQueuedLarge : Self.maxQueuedGrid
@@ -128,10 +145,12 @@ public final class PhotosFeature: XyncFeature {
     }
 
     /// Copy originals into `dir` (free names). `completion` gets the saved files, on any thread.
-    public func pull(_ ids: [String], into dir: URL, completion: @escaping (Result<[URL], Error>) -> Void = { _ in }) {
-        server?.queue.async { [self] in
+    public var selection: UUID? { server?.displayedSelection }
+
+    public func pull(_ ids: [String], into dir: URL, selection: UUID? = nil, completion: @escaping (Result<[URL], Error>) -> Void = { _ in }) {
+        server?.forSelection(selection, otherwise: { completion(.failure(PullError.phone("offline"))) }) { [self] in
             guard !ids.isEmpty else { completion(.success([])); return }
-            guard let server, let phone = server.connectedPhones.first else { completion(.failure(PullError.phone("offline"))); return }
+            guard let server, let phone = server.selectedConnected else { completion(.failure(PullError.phone("offline"))); return }
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let m = MediaPull(mediaIds: Array(ids.prefix(500)))
             pulls[m.id] = Pull(dir: dir, completion: completion)
@@ -154,6 +173,7 @@ public final class PhotosFeature: XyncFeature {
     // MARK: phone -> Mac
 
     public func handle(_ message: any XyncMessage, payload: Data, from deviceId: String) -> FeatureResult {
+        guard server?.selectedDeviceId == deviceId else { return .notMine }
         switch message {
         case let l as MediaList: listed(l)
         case let a as MediaAlbums:
@@ -195,7 +215,7 @@ public final class PhotosFeature: XyncFeature {
     }
 
     private func request(offset: Int, limit: Int, reload: Bool) {
-        guard let server, let phone = server.connectedPhones.first else {
+        guard let server, let phone = server.selectedConnected else {
             listRequest = nil
             lib.loading = false; lib.error = "offline"
             publish(); return
@@ -251,7 +271,7 @@ public final class PhotosFeature: XyncFeature {
     }
 
     private func requestAlbums() {
-        guard albumsRequest == nil, let server, let phone = server.connectedPhones.first else { return }
+        guard albumsRequest == nil, let server, let phone = server.selectedConnected else { return }
         let m = MediaAlbumsGet()
         albumsRequest = m.id
         server.send(m, to: phone)
@@ -272,7 +292,7 @@ public final class PhotosFeature: XyncFeature {
     }
 
     private func pump() {
-        guard let server, let phone = server.connectedPhones.first else { return }
+        guard let server, let phone = server.selectedConnected else { return }
         for large in [true, false] {
             let limit = large ? 1 : 2
             while inFlight.values.filter({ $0.large == large }).count < limit, let q = queue[large], !q.isEmpty {

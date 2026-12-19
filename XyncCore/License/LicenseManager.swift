@@ -13,9 +13,8 @@ public final class LicenseManager: ObservableObject {
     private let macId: String
     private let macName: () -> String
     private let now: () -> Date
-    /// Debug builds also accept keys from Dodo's test mode; release builds only live keys.
-    private let allowTestMode: Bool
     private let productIds: Set<String>
+    private let testProductIds: Set<String>
     /// An official release (trial and license); otherwise built from source and free.
     private let official: Bool
     private var record: LicenseRecord
@@ -30,11 +29,16 @@ public final class LicenseManager: ObservableObject {
         self.macId = macId
         self.macName = macName
         self.now = now
-        self.allowTestMode = allowTestMode
+        self.testProductIds = allowTestMode ? LicenseConfig.testProductIds : []
         self.productIds = productIds
         self.official = official
         let t = now()
-        if let r = storage.load() {
+        if var r = storage.load() {
+            // Older builds shared the Keychain and allowed arbitrary test products.
+            if let saved = r.license {
+                let allowed = saved.testMode ? testProductIds : productIds
+                if !allowed.contains(saved.productId ?? "") { r.license = nil }
+            }
             record = r
         } else {
             record = LicenseRecord(trialStart: t)
@@ -114,30 +118,38 @@ public final class LicenseManager: ObservableObject {
     public func activate(_ raw: String) async throws {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw LicenseError.empty }
-        if productIds.isEmpty && !allowTestMode { throw LicenseError.notConfigured }
-        var test = false
+        guard !productIds.isEmpty || !testProductIds.isEmpty else { throw LicenseError.notConfigured }
+        var test = productIds.isEmpty
         let a: DodoLicenseClient.Activation
         do {
-            a = try await client.activate(key: key, name: macName(), test: false)
-        } catch LicenseError.notFound where allowTestMode {
+            a = try await client.activate(key: key, name: macName(), test: test)
+        } catch LicenseError.notFound where !test && !testProductIds.isEmpty {
             a = try await client.activate(key: key, name: macName(), test: true)
             test = true
         }
-        if !productIds.isEmpty, !(a.productId.map(productIds.contains) ?? false) {
+        let allowed = test ? testProductIds : productIds
+        if !allowed.contains(a.productId ?? "") {
             Log.write("license: key is for product \(a.productId ?? "?"), not Xync")
             try? await client.deactivate(key: key, instanceId: a.instanceId, test: test) // give the activation back
             throw LicenseError.wrongProduct
+        }
+        var next = record
+        let t = now()
+        next.license = LicenseInfo(key: key, instanceId: a.instanceId, macId: macId, productId: a.productId, productName: a.productName,
+                                     customerName: a.customerName, customerEmail: a.customerEmail, activatedAt: t, lastValidated: t,
+                                     testMode: test)
+        guard storage.save(next) else {
+            if record.license?.instanceId != a.instanceId {
+                try? await client.deactivate(key: key, instanceId: a.instanceId, test: test)
+            }
+            throw LicenseError.storageUnavailable
         }
         // a different key that was active here: free its activation (best effort)
         if let old = record.license, old.macId == macId, !old.revoked, old.instanceId != a.instanceId {
             let c = client
             Task.detached { try? await c.deactivate(key: old.key, instanceId: old.instanceId, test: old.testMode) }
         }
-        let t = now()
-        record.license = LicenseInfo(key: key, instanceId: a.instanceId, macId: macId, productId: a.productId, productName: a.productName,
-                                     customerName: a.customerName, customerEmail: a.customerEmail, activatedAt: t, lastValidated: t,
-                                     testMode: test)
-        storage.save(record)
+        record = next
         Log.write("license: activated\(test ? " (test mode)" : "") for \(a.productName ?? a.productId ?? "?")")
         refresh()
     }
@@ -172,7 +184,7 @@ public final class LicenseManager: ObservableObject {
             try await client.deactivate(key: l.key, instanceId: l.instanceId, test: l.testMode)
         }
         record.license = nil
-        storage.save(record)
+        guard storage.save(record) else { refresh(); throw LicenseError.storageUnavailable }
         Log.write("license: deactivated on this Mac")
         refresh()
     }

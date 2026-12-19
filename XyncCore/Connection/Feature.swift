@@ -3,6 +3,11 @@ import Foundation
 /// A feature module (Clipboard, Notifications, Files, …) plugged into the server.
 /// All calls happen on the server's queue.
 public protocol XyncFeature: AnyObject {
+    var handlesAllPhones: Bool { get }
+    func selectionChanged()
+    func forgot(_ deviceId: String)
+    func disconnected(_ deviceId: String)
+
     func attach(to server: XyncServer)
     /// Handle a phone message. `.notMine` lets other features try; `.handled(ack)` replies to actions.
     func handle(_ message: any XyncMessage, payload: Data, from deviceId: String) -> FeatureResult
@@ -23,6 +28,11 @@ public enum FeatureResult {
 }
 
 public extension XyncFeature {
+    var handlesAllPhones: Bool { false }
+    func selectionChanged() {}
+    func forgot(_ deviceId: String) {}
+    func disconnected(_ deviceId: String) {}
+
     func contribute(to snapshot: inout SyncSnapshot) {}
     func peerSnapshot(_ snapshot: SyncSnapshot, from deviceId: String) {}
     func actionCompleted(_ message: any XyncMessage, ok: Bool, error: String?, deviceId: String) {}

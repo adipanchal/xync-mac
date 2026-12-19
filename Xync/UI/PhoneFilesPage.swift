@@ -88,19 +88,20 @@ struct PhoneFilesPage: View {
         model.phoneFiles.download(e, in: path) { url in
             guard let url else { return }
             DispatchQueue.main.async {
-                if thenOpen && !e.dir { NSWorkspace.shared.open(url) } else { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                if thenOpen && !e.dir { ReceivedMedia.openOrReveal(url) } else { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             }
         }
     }
 
     private func upload() {
         NSApp.activate()
+        let selectionAtOpen = model.state.selectionID
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = true
         panel.prompt = "Copy"
         panel.message = "Choose files or folders to copy to “\(title(model.state.phoneFiles))” on your phone"
-        if panel.runModal() == .OK { model.files.send(panel.urls, destDir: path) }
+        if panel.runModal() == .OK { model.files.send(panel.urls, destDir: path, selection: selectionAtOpen) }
     }
 
     @ViewBuilder private func overlay(_ fs: PhoneFilesState, empty: Bool) -> some View {
@@ -211,7 +212,8 @@ private final class PromisedItem: NSObject {
     let path: String
     let entry: FsEntry
     let phoneFiles: PhoneFilesFeature
-    init(path: String, entry: FsEntry, phoneFiles: PhoneFilesFeature) { self.path = path; self.entry = entry; self.phoneFiles = phoneFiles }
+    let selection: UUID?
+    init(path: String, entry: FsEntry, phoneFiles: PhoneFilesFeature) { self.selection = phoneFiles.selection; self.path = path; self.entry = entry; self.phoneFiles = phoneFiles }
 }
 
 private struct PhoneFileTable: NSViewRepresentable {
@@ -483,6 +485,7 @@ private struct PhoneFileTable: NSViewRepresentable {
         @objc private func saveItems() {
             let items = targets()
             guard let p = parent, !items.isEmpty else { return }
+            let selectionAtOpen = p.files.selection
             let panel = NSOpenPanel()
             panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
             panel.prompt = "Copy Here"
@@ -490,7 +493,7 @@ private struct PhoneFileTable: NSViewRepresentable {
             guard panel.runModal() == .OK, let dir = panel.url else { return }
             for e in items {
                 let dest = dir.appendingPathComponent(FilesFeature.sanitize(e.name))
-                p.phoneFiles.pull(FilesFeature.joinPath([folder, e.name]), isDir: e.dir, to: dest)
+                p.phoneFiles.pull(FilesFeature.joinPath([folder, e.name]), isDir: e.dir, to: dest, selection: selectionAtOpen)
             }
         }
 
@@ -506,10 +509,11 @@ private struct PhoneFileTable: NSViewRepresentable {
 
         @objc private func uploadHere() {
             guard let p = parent, !folder.isEmpty, p.canDrop else { return }
+            let selectionAtOpen = p.files.selection
             let panel = NSOpenPanel()
             panel.allowsMultipleSelection = true; panel.canChooseDirectories = true
             panel.prompt = "Copy"
-            if panel.runModal() == .OK { p.files.send(panel.urls, destDir: folder) }
+            if panel.runModal() == .OK { p.files.send(panel.urls, destDir: folder, selection: selectionAtOpen) }
         }
 
         // MARK: drag out (phone → Mac): a file promise per row, fulfilled by pulling it
@@ -533,7 +537,7 @@ private struct PhoneFileTable: NSViewRepresentable {
                 completionHandler(CocoaError(.fileWriteUnknown)); return
             }
             // Finder waits for the completion; the transfer shows its progress under the list meanwhile.
-            item.phoneFiles.pull(item.path, isDir: item.entry.dir, to: url) { completionHandler($0) }
+            item.phoneFiles.pull(item.path, isDir: item.entry.dir, to: url, selection: item.selection) { completionHandler($0) }
         }
 
         nonisolated func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue { promiseQueue }
@@ -576,14 +580,15 @@ private enum PhoneFileEdits {
     static func copy(_ paths: [String], cut: Bool) {
         guard !paths.isEmpty else { return }
         pasteboard.clearContents()
-        pasteboard.setPropertyList(["paths": paths, "cut": cut] as [String: Any], forType: type)
+        pasteboard.setPropertyList(["paths": paths, "cut": cut, "selection": AppModel.shared.state.selectionID.uuidString] as [String: Any], forType: type)
     }
 
     static func paste(into dir: String, _ phoneFiles: PhoneFilesFeature, _ files: FilesFeature) {
         if let clip = pasteboard.propertyList(forType: type) as? [String: Any], let paths = clip["paths"] as? [String] {
+            guard let owner = phoneFiles.selection, clip["selection"] as? String == owner.uuidString else { return }
             let cut = clip["cut"] as? Bool ?? false
             let change = pasteboard.changeCount
-            phoneFiles.copy(paths, to: dir, move: cut) { error in
+            phoneFiles.copy(paths, to: dir, move: cut, selection: owner) { error in
                 DispatchQueue.main.async {
                     if cut, error == nil, pasteboard.changeCount == change { pasteboard.clearContents() } // moved: can't be pasted again
                     report(error, cut ? "Couldn't move everything" : "Couldn't copy everything")
@@ -604,8 +609,9 @@ private enum PhoneFileEdits {
         alert.addButton(withTitle: "Cancel")
         alert.buttons[0].keyEquivalent = "" // Return must not delete
         alert.buttons[1].keyEquivalent = "\u{1b}"
+        let owner = phoneFiles.selection
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        phoneFiles.delete(paths) { error in DispatchQueue.main.async { report(error, "Couldn't delete everything") } }
+        phoneFiles.delete(paths, selection: owner) { error in DispatchQueue.main.async { report(error, "Couldn't delete everything") } }
     }
 
     static func newFolder(in dir: String, _ phoneFiles: PhoneFilesFeature) {
@@ -618,11 +624,12 @@ private enum PhoneFileEdits {
         alert.window.initialFirstResponder = field
         alert.addButton(withTitle: "Create")
         alert.addButton(withTitle: "Cancel")
+        let owner = phoneFiles.selection
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
         guard !name.contains("/"), name != ".", name != ".." else { report("name", "Couldn't create the folder"); return }
-        phoneFiles.makeFolder(FilesFeature.joinPath([dir, name])) { error in
+        phoneFiles.makeFolder(FilesFeature.joinPath([dir, name]), selection: owner) { error in
             DispatchQueue.main.async { report(error, "Couldn't create the folder") }
         }
     }

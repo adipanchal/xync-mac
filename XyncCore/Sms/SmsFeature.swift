@@ -35,19 +35,27 @@ public final class SmsFeature: XyncFeature {
 
     public init() {}
 
+    public func selectionChanged() {
+        pending.removeAll()
+        state = SmsState()
+        outgoing.removeAll()
+        readUpTo.removeAll()
+        publish()
+    }
+
     public func attach(to server: XyncServer) { self.server = server }
 
     // MARK: UI (any thread)
 
     public func refreshThreads(older: Bool = false) {
-        server?.queue.async { [self] in
+        server?.forSelection { [self] in
             let before = older ? state.threads.last?.date : nil
             request(SmsThreadsGet(limit: 50, before: before), .threads(older: older)) { $0.loadingThreads = true }
         }
     }
 
-    public func loadMessages(_ threadId: String, older: Bool = false) {
-        server?.queue.async { [self] in
+    public func loadMessages(_ threadId: String, older: Bool = false, selection: UUID? = nil) {
+        server?.forSelection(selection) { [self] in
             let before = older ? state.messages[threadId]?.first.map { Int64($0.date.timeIntervalSince1970 * 1000) } : nil
             request(SmsMessagesGet(threadId: threadId, limit: 50, before: before), .messages(threadId: threadId, older: older)) {
                 $0.loadingThread = threadId
@@ -56,9 +64,9 @@ public final class SmsFeature: XyncFeature {
     }
 
     /// Send a text. `threadId` nil = a new conversation (shown under "new:<address>" until refreshed).
-    public func send(to address: String, body: String, threadId: String?) {
-        server?.queue.async { [self] in
-            guard let phone = server?.connectedPhones.first ?? server?.pairing.phones.last?.deviceId else { return }
+    public func send(to address: String, body: String, threadId: String?, selection: UUID? = nil) {
+        server?.forSelection(selection) { [self] in
+            guard let phone = server?.selectedDeviceId else { return }
             let m = SmsSend(address: address, body: body)
             let key = threadId ?? "new:\(address)"
             outgoing[m.id] = key
@@ -69,10 +77,10 @@ public final class SmsFeature: XyncFeature {
     }
 
     /// The user is looking at this conversation: clear its unread count here and on the phone.
-    public func markRead(_ threadId: String) {
-        server?.queue.async { [self] in
+    public func markRead(_ threadId: String, selection: UUID? = nil) {
+        server?.forSelection(selection) { [self] in
             guard let i = state.threads.firstIndex(where: { $0.threadId == threadId }), state.threads[i].unreadCount > 0,
-                  let phone = server?.connectedPhones.first ?? server?.pairing.phones.last?.deviceId else { return }
+                  let phone = server?.selectedDeviceId else { return }
             let upTo = state.threads[i].date
             readUpTo[threadId] = upTo
             state.threads[i].unreadCount = 0
@@ -89,7 +97,7 @@ public final class SmsFeature: XyncFeature {
     }
 
     private func request(_ m: any XyncMessage, _ r: Request, mark: (inout SmsState) -> Void) {
-        guard let server, let phone = server.connectedPhones.first else {
+        guard let server, let phone = server.selectedConnected else {
             state.error = "Phone not connected"
             publish(); return
         }
@@ -109,6 +117,7 @@ public final class SmsFeature: XyncFeature {
     // MARK: phone -> Mac
 
     public func handle(_ message: any XyncMessage, payload: Data, from deviceId: String) -> FeatureResult {
+        guard server?.selectedDeviceId == deviceId else { return .notMine }
         switch message {
         case let t as SmsThreads:
             guard case let .threads(older)? = pending.removeValue(forKey: t.refId) else { return .handled(nil) }

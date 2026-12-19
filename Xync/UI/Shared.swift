@@ -33,19 +33,20 @@ extension AppModel {
     }
 
     /// The connected phone, else the one being waited for, else a disconnected one.
-    var mainPhone: XyncState.Phone? { connectedPhone ?? state.phones.first { !$0.paused } ?? state.phones.first }
+    var mainPhone: XyncState.Phone? { state.selectedPhone }
 
     var phoneName: String { mainPhone?.name ?? "Your phone" }
 
     /// "Send files…": a file picker, then off to the phone.
     func chooseFilesToSend() {
+        let selection = state.selectionID
         NSApp.activate()
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.prompt = "Send"
         panel.message = "Choose files to send to \(phoneName)"
-        if panel.runModal() == .OK { files.send(panel.urls) }
+        if panel.runModal() == .OK { files.send(panel.urls, selection: selection) }
     }
 
     func openReceivedFiles() {
@@ -167,7 +168,7 @@ struct ConnectPhoneButton: View {
 
                     VStack(spacing: 3) {
                         Text("Scan with your phone").font(.headline)
-                        Text("In Xync on your phone, tap Scan QR code. You can also use the camera app.")
+                        Text("In Xync on your phone, tap Scan QR code. Keep this code private.")
                             .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -204,7 +205,9 @@ enum QRCode {
     static func image(_ text: String) -> NSImage? {
         if let c = cache, c.0 == text { return c.1 }
         let f = CIFilter.qrCodeGenerator()
-        f.message = Data(text.utf8)
+        // Plain text avoids dispatch through a system camera's URL handler.
+        let payload = text.replacingOccurrences(of: "xync://pair?", with: "Xync Pair ")
+        f.message = Data(payload.utf8)
         f.correctionLevel = "M"
         guard let out = f.outputImage,
               let cg = CIContext(options: [.useSoftwareRenderer: true]).createCGImage(out, from: out.extent) else { return nil }

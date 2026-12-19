@@ -28,6 +28,9 @@ public struct XyncState: Equatable {
     public var port: UInt16?
     public var listening = false
     public var phones: [Phone] = []
+    public fileprivate(set) var selectedDeviceId: String?
+    public fileprivate(set) var selectionID = UUID()
+    public var selectedPhone: Phone? { phones.first { $0.deviceId == selectedDeviceId } }
     public var pairingModeUntil: Date?
     /// While pairing mode is on: the xync://pair URI to show as a QR code (§4.12).
     public var pairingQR: String?
@@ -80,10 +83,53 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
     private var ttlTimer: DispatchSourceTimer?
     /// No trial and no license (PROTOCOL.md §4.13): paired phones are turned away with `unlicensed`.
     private var locked = false
+    private var qrReservation: UUID?
+    private var changingSelection = false
+    private let selectionLock = NSLock()
+    private var displayed = UUID()
+    public var displayedSelection: UUID { selectionLock.withLock { displayed } }
+    var selectionID: UUID { state.selectionID }
+    var selectedDeviceId: String? { state.selectedDeviceId }
+    var selectedConnected: String? { selectedDeviceId.flatMap { connectedPhones.contains($0) ? $0 : nil } }
+
+    // Capture the selection the user saw, even when the server queue has moved on.
+    func forSelection(_ expected: UUID? = nil, otherwise cancelled: @escaping () -> Void = {}, _ work: @escaping () -> Void) {
+        let target = expected ?? displayedSelection
+        queue.async { [self] in
+            guard state.selectionID == target else { cancelled(); return }
+            work()
+        }
+    }
+
+    public func selectPhone(_ id: String) {
+        queue.async { [self] in
+            guard pairing.phones.contains(where: { $0.deviceId == id }), id != selectedDeviceId else { return }
+            select(id)
+            publish()
+            if let c = active[id], let snapshot = c.lastSnapshot {
+                for f in features where !f.handlesAllPhones { f.peerSnapshot(snapshot, from: id) }
+            }
+        }
+    }
+
+    private func select(_ id: String?) {
+        changingSelection = true
+        state.selectedDeviceId = id
+        pairing.selectedId = id
+        state.selectionID = UUID()
+        for f in features { f.selectionChanged() }
+        changingSelection = false
+    }
+
+    private func accepts(_ feature: XyncFeature, from id: String) -> Bool {
+        feature.handlesAllPhones || id == selectedDeviceId
+    }
 
     public init(identity: IdentityStore = IdentityStore(), pairing: PairingStore = PairingStore()) {
         self.identity = identity
         self.pairing = pairing
+        state.selectedDeviceId = pairing.selectedId
+        displayed = state.selectionID
         state.identityWarning = identity.keychainError
     }
 
@@ -99,19 +145,20 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
 
     /// Send a plain message to every connected phone (on queue).
     func broadcast(_ m: any XyncMessage) {
-        for c in active.values where c.phase == .paired { c.send(m) }
+        if let id = selectedConnected { send(m, to: id) }
     }
 
     /// Send a plain message to one phone if it is connected (on queue).
     func send(_ m: any XyncMessage, payload: Data = Data(), to deviceId: String) {
-        if let c = active[deviceId], c.phase == .paired { c.send(m, payload: payload) }
+        if let c = active[deviceId], c.ready { c.send(m, payload: payload) }
     }
 
     /// Queue an action for a phone (PROTOCOL.md §5.2): sent now if connected, else after reconnect
     /// (within its TTL). The result arrives in `actionCompleted` of every feature.
     func sendAction(_ m: any XyncMessage, payload: Data = Data(), to deviceId: String) {
+        guard !locked, pairing.phones.contains(where: { $0.deviceId == deviceId }) else { return }
         let p = queue(for: deviceId).add(m, payload: payload)
-        if let c = active[deviceId], c.phase == .paired {
+        if let c = active[deviceId], c.ready {
             p.sent = true
             c.send(m, payload: payload)
         }
@@ -119,11 +166,11 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
 
     private func completed(_ m: any XyncMessage, ok: Bool, error: String?, deviceId: String) {
         if !ok { Log.write("action \(type(of: m).type) to \(phoneName(deviceId) ?? deviceId) failed: \(error ?? "?")") }
-        for f in features { f.actionCompleted(m, ok: ok, error: error, deviceId: deviceId) }
+        for f in features where accepts(f, from: deviceId) { f.actionCompleted(m, ok: ok, error: error, deviceId: deviceId) }
     }
 
     /// Phones with a live paired session (on queue).
-    var connectedPhones: [String] { active.filter { $0.value.phase == .paired }.map(\.key) }
+    var connectedPhones: [String] { active.filter { $0.value.ready }.map(\.key) }
 
     /// Measure the round trip to a phone (result in `rtt(for:)` once the pong arrives).
     func ping(_ deviceId: String) { active[deviceId]?.sendPing() }
@@ -176,6 +223,21 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
         queue.asyncAfter(deadline: .now() + 1.0, execute: w)
     }
 
+    private var discoveryName: String {
+        state.pairingModeUntil == nil ? "Xync Mac " + String(identity.deviceId.prefix(6)) : identity.name
+    }
+
+    private var service: NWListener.Service {
+        NWListener.Service(name: discoveryName, type: Self.serviceType, domain: nil,
+                           txtRecord: NWTXTRecord(["id": identity.deviceId, "v": "\(protocolVersion)"]))
+    }
+
+    private func refreshAdvertisement() {
+        guard state.listening, let port = state.port else { return }
+        listener?.service = service
+        beacon.start(deviceId: identity.deviceId, tcpPort: port, name: discoveryName)
+    }
+
     private func startNetworking(port: UInt16) {
         let tcp = NWProtocolTCP.Options()
         tcp.enableKeepalive = true
@@ -188,8 +250,7 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
         params.includePeerToPeer = false
         do {
             let l = port == 0 ? try NWListener(using: params) : try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
-            l.service = NWListener.Service(name: identity.name, type: Self.serviceType, domain: nil,
-                                           txtRecord: NWTXTRecord(["id": identity.deviceId, "v": "\(protocolVersion)"]))
+            l.service = service
             l.stateUpdateHandler = { [weak self, weak l] st in
                 guard let self, let l, self.listener === l else { return }
                 switch st {
@@ -198,7 +259,7 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
                     self.state.port = p
                     self.state.listening = true
                     self.refreshPairingQR()
-                    self.beacon.start(deviceId: self.identity.deviceId, tcpPort: p, name: self.identity.name)
+                    self.beacon.start(deviceId: self.identity.deviceId, tcpPort: p, name: self.discoveryName)
                     self.event("Listening on port \(p)")
                 case .failed(let err):
                     l.cancel()
@@ -243,7 +304,6 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
 
     func classify(_ hello: Hello) -> Classification {
         if let p = pairing.find(deviceId: hello.deviceId, identityPub: hello.identityPub) {
-            if p.name != hello.name { pairing.save(hello) } // keep the display name current
             if locked { return .unlicensed }
             return pairing.isPaused(p.deviceId) ? .paused : .known
         }
@@ -251,9 +311,9 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
         return .reject
     }
 
-    func snapshot() -> SyncSnapshot {
+    func snapshot(for id: String) -> SyncSnapshot {
         var s = SyncSnapshot(notifications: [], dnd: DndView(on: false)) // Mac Focus state arrives in M7
-        for f in features { f.contribute(to: &s) }
+        for f in features where accepts(f, from: id) { f.contribute(to: &s) }
         return s
     }
 
@@ -272,8 +332,16 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
         publish()
     }
 
-    private func endPairingMode() {
+    private func endPairingMode(except accepted: PeerConnection? = nil) {
+        pairingTimer?.cancel()
+        qrReservation = nil
+        state.pairing = nil
+        for c in Array(pending.values) + Array(active.values) where c !== accepted && c.phase == .pairing {
+            c.rejectPairing()
+        }
+        let wasOpen = state.pairingModeUntil != nil
         state.pairingModeUntil = nil
+        if wasOpen { refreshAdvertisement() }
         state.pairingQR = nil
         qrSecret = nil
     }
@@ -288,16 +356,23 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
     }
 
     /// Whether a phone's QR proof matches the code on screen (§4.12). False when pairing mode is off.
-    func checkQRProof(_ proof: String, transcript: Data) -> Bool {
+    func checkQRProof(_ proof: String, transcript: Data, connectionId: UUID) -> Bool {
         guard let secret = qrSecret, let until = state.pairingModeUntil, until > Date() else { return false }
-        return QRPairing.verify(proof, secret: secret, transcript: transcript)
+        guard !locked, qrReservation == nil, QRPairing.verify(proof, secret: secret, transcript: transcript) else { return false }
+        qrReservation = connectionId
+        qrSecret = nil
+        state.pairingQR = nil
+        publish()
+        return true
     }
 
     /// Puts `c`'s code on screen. False while another phone's code is showing (§4.8: one code at a time):
     /// a newcomer never replaces the code the user is comparing, or a device on the network could swap
     /// its own code in just as the user clicks Connect.
     func pairingStarted(_ c: PeerConnection) -> Bool {
-        guard let h = c.peerHello, let k = c.keys else { return false }
+        guard !locked, qrReservation == nil, let h = c.peerHello, let k = c.keys,
+              pairing.find(deviceId: h.deviceId, identityPub: h.identityPub) != nil ||
+              (state.pairingModeUntil ?? .distantPast) > Date() else { return false }
         if let p = state.pairing, p.connectionId != c.id, connection(p.connectionId)?.phase == .pairing {
             state.pairing?.othersTried += 1
             event("'\(h.name)' asked to pair while another code was showing; refused")
@@ -317,26 +392,35 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
         publish()
     }
 
-    func paired(_ c: PeerConnection, peer: Hello) {
+    func paired(_ c: PeerConnection, peer: Hello) -> Bool {
+        let known = pairing.find(deviceId: peer.deviceId, identityPub: peer.identityPub) != nil
+        let open = (state.pairingModeUntil ?? .distantPast) > Date()
+        guard !locked, c.authenticated, known || open,
+              qrReservation.map({ $0 == c.id && open }) ?? (state.pairing?.connectionId == c.id) else { return false }
+        endPairingMode(except: c)
+        revoke(peer.deviceId, except: c)
         pairing.save(peer)
         pairing.setPaused(peer.deviceId, false)
-        state.pairing = nil
-        endPairingMode()
-        pairingTimer?.cancel()
+        select(peer.deviceId)
         event("Paired with \(peer.name)")
+        return true
     }
 
-    /// The phone's user asked to connect (§4.11).
-    func resumed(_ c: PeerConnection) {
-        guard let h = c.peerHello else { return }
+    func resumed(_ c: PeerConnection) -> Bool {
+        guard !locked, let h = c.peerHello, pending[c.id] === c,
+              pairing.find(deviceId: h.deviceId, identityPub: h.identityPub) != nil else { return false }
         pairing.setPaused(h.deviceId, false)
-        Log.write("\(h.name) was reconnected on the phone")
+        return true
     }
 
-    func connectionAuthenticated(_ c: PeerConnection) {
-        guard let h = c.peerHello else { return }
+    func connectionAuthenticated(_ c: PeerConnection) -> Bool {
+        guard !locked, c.authenticated, let h = c.peerHello, !pairing.isPaused(h.deviceId),
+              pending[c.id] === c || active[h.deviceId] === c,
+              pairing.find(deviceId: h.deviceId, identityPub: h.identityPub) != nil else { return false }
+        pairing.updateName(h)
         pending[c.id] = nil
         if let old = active[h.deviceId], old !== c {
+            for f in features { f.disconnected(h.deviceId) }
             old.fail("replaced", reason: "replaced by a newer connection") // §4.10
         }
         active[h.deviceId] = c
@@ -347,6 +431,7 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
         phoneViews[h.deviceId] = v
         state.versionMismatch = nil
         event("Connected to \(h.name) (\(c.remoteAddress))")
+        return true
     }
 
     func connectionClosed(_ c: PeerConnection, reason: String) {
@@ -354,6 +439,7 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
         if state.pairing?.connectionId == c.id { state.pairing = nil }
         if let h = c.peerHello, active[h.deviceId] === c {
             active[h.deviceId] = nil
+            for f in features { f.disconnected(h.deviceId) }
             phoneViews[h.deviceId]?.connected = false
             phoneViews[h.deviceId]?.address = nil
             for p in queue(for: h.deviceId).dropNonRetry() { completed(p.message, ok: false, error: "disconnected", deviceId: h.deviceId) }
@@ -365,20 +451,21 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
 
     /// Feature messages from a phone.
     func handle(_ m: any XyncMessage, payload: Data, from c: PeerConnection) -> FeatureResult {
-        guard let id = c.peerHello?.deviceId else { return .notMine }
+        guard let id = c.peerHello?.deviceId, active[id] === c else { return .notMine }
         switch m {
         case let s as SyncSnapshot:
             phoneViews[id]?.battery = s.battery
             phoneViews[id]?.dndOn = s.dnd.on
             publish()
-            for f in features { f.peerSnapshot(s, from: id) }
+            c.lastSnapshot = s
+            for f in features where accepts(f, from: id) { f.peerSnapshot(s, from: id) }
             return .handled(nil)
         case let b as BatteryMsg:
             phoneViews[id]?.battery = BatteryView(level: b.level, charging: b.charging)
             publish()
             return .handled(nil)
         default:
-            for f in features {
+            for f in features where accepts(f, from: id) {
                 let r = f.handle(m, payload: payload, from: id)
                 if case .notMine = r { continue }
                 return r
@@ -413,9 +500,11 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
     public func startPairingMode() {
         queue.async { [self] in
             guard !locked else { Log.write("pairing mode refused: no license"); return }
+            endPairingMode()
             state.pairingModeUntil = Date().addingTimeInterval(120)
             var rng = SystemRandomNumberGenerator() // cryptographically secure on Apple platforms
             qrSecret = Data((0..<16).map { _ in UInt8.random(in: .min ... .max, using: &rng) })
+            refreshAdvertisement()
             refreshPairingQR(publishing: false)
             event("Pairing mode on for 2 minutes")
         }
@@ -468,6 +557,7 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
     /// Disconnect without unpairing; lasts until `connect`, or until the user reconnects on the phone (§4.11).
     public func disconnect(deviceId: String) {
         queue.async { [self] in
+            for c in Array(pending.values) where c.peerHello?.deviceId == deviceId { c.close("paused") }
             pairing.setPaused(deviceId, true)
             active[deviceId]?.fail("paused", "Disconnected on the Mac", reason: "disconnected by the user")
             event("Disconnect clicked")
@@ -485,10 +575,28 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
     public func forget(deviceId: String) {
         queue.async { [self] in
             pairing.forget(deviceId)
-            phoneViews[deviceId] = nil
-            active[deviceId]?.fail("not_paired", "This Mac forgot the phone", reason: "forgotten")
+            revoke(deviceId)
+            if selectedDeviceId == deviceId { select(pairing.selectedId) }
             event("Forgot phone")
         }
+    }
+
+    private func revoke(_ id: String, except accepted: PeerConnection? = nil) {
+        // A feature may publish while clearing its caches. Show only the complete change.
+        changingSelection = true
+        defer { changingSelection = false }
+        for c in Array(pending.values) where c !== accepted && c.peerHello?.deviceId == id {
+            c.close("forgotten")
+        }
+        if let c = active[id], c !== accepted {
+            if state.pairing?.connectionId == c.id { state.pairing = nil }
+            active[id] = nil
+            c.fail("not_paired", "This Mac forgot the phone", reason: "forgotten")
+        }
+        phoneViews[id] = nil
+        queues[id] = nil
+        dedupes[id] = nil
+        for f in features { f.forgot(id) }
     }
 
     public func dismissVersionWarning() {
@@ -503,6 +611,7 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
     }
 
     private func publish() {
+        guard !changingSelection else { return }
         var s = state
         s.phones = pairing.phones.map { p in
             var v = phoneViews[p.deviceId] ?? .init(deviceId: p.deviceId, name: p.name, connected: false)
@@ -510,6 +619,9 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
             return v
         }
         let cb = onState
-        DispatchQueue.main.async { cb?(s) }
+        DispatchQueue.main.async { [weak self] in
+            self?.selectionLock.withLock { self?.displayed = s.selectionID }
+            cb?(s)
+        }
     }
 }

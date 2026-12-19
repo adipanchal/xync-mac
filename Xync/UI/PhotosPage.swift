@@ -1,3 +1,5 @@
+import AVFoundation
+import ImageIO
 import AppKit
 import XyncCore
 import Combine
@@ -34,6 +36,23 @@ final class PhotosModel: ObservableObject {
     private var opened: [String: URL] = [:]
 
     init() { grid.countLimit = 5000; sharpCache.totalCostLimit = 250_000_000 }
+
+    private(set) var generation = UUID()
+    func reset() {
+        generation = UUID()
+        library = PhotosLibrary()
+        grid.removeAllObjects()
+        sharpCache.removeAllObjects()
+        large = [:]
+        covers = [:]
+        missing = []
+        notice = nil
+        fetching = []
+        waiting = [:]
+        largeOrder = []
+        coverIds = []
+        opened = [:]
+    }
 
     func set(_ l: PhotosLibrary) {
         if l != library { library = l }
@@ -383,6 +402,7 @@ struct PhotoActions {
     }
 
     func copyTo(_ ids: [String]) {
+        let owner = photos.selection
         guard !ids.isEmpty else { return }
         NSApp.activate()
         let panel = NSOpenPanel()
@@ -390,7 +410,7 @@ struct PhotoActions {
         panel.prompt = "Copy Here"
         panel.message = "Choose where to copy \(ids.count == 1 ? "this item" : "\(ids.count) items") on this Mac"
         guard panel.runModal() == .OK, let dir = panel.url else { return }
-        photos.pull(ids, into: dir) { r in
+        photos.pull(ids, into: dir, selection: owner) { r in
             switch r {
             case .success(let urls): DispatchQueue.main.async { if !urls.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(urls) } }
             case .failure(let e): fail(e)
@@ -403,14 +423,15 @@ struct PhotoActions {
         if let u = lib.openedFile(item.mediaId) { done(u); return }
         guard lib.wait(for: item.mediaId, done) else { return }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("Xync Photos/\(UUID().uuidString)")
+        let generation = lib.generation
         photos.pull([item.mediaId], into: dir) { r in
             if case .failure(let e) = r { DispatchQueue.main.async { MainActor.assumeIsolated { fail(e) } } }
-            DispatchQueue.main.async { MainActor.assumeIsolated { lib.arrived(item.mediaId, (try? r.get())?.first) } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { guard generation == lib.generation else { return }; lib.arrived(item.mediaId, (try? r.get())?.first) } }
         }
     }
 
     /// Open the original in its Mac app (Preview, QuickTime…).
-    func open(_ item: MediaItem) { original(item) { if let u = $0 { NSWorkspace.shared.open(u) } } }
+    func open(_ item: MediaItem) { original(item) { if let u = $0 { ReceivedMedia.openOrReveal(u) } } }
 }
 
 // MARK: - Album chips
@@ -841,7 +862,7 @@ private struct PhotoGrid: NSViewRepresentable {
                                              completionHandler: @escaping ((any Error)?) -> Void) {
             guard let p = filePromiseProvider.userInfo as? PromisedPhoto else { completionHandler(CocoaError(.fileWriteUnknown)); return }
             // Finder waits; the copy shows as "Copying from phone…" under the grid meanwhile.
-            p.photos.pull([p.item.mediaId], into: url.deletingLastPathComponent()) { r in
+            p.photos.pull([p.item.mediaId], into: url.deletingLastPathComponent(), selection: p.selection) { r in
                 if case .failure(let e) = r { completionHandler(e) } else { completionHandler(nil) }
             }
         }
@@ -853,7 +874,8 @@ private struct PhotoGrid: NSViewRepresentable {
 private final class PromisedPhoto: NSObject {
     let item: MediaItem
     let photos: PhotosFeature
-    init(item: MediaItem, photos: PhotosFeature) { self.item = item; self.photos = photos }
+    let selection: UUID?
+    init(item: MediaItem, photos: PhotosFeature) { self.selection = photos.selection; self.item = item; self.photos = photos }
 }
 
 /// A run of photos under one heading: Last 7 Days, then a month. (Single days would leave mostly empty rows.)
@@ -1033,5 +1055,28 @@ private final class PhotoCell: NSCollectionViewItem {
         view.layer?.borderWidth = on ? 3 : 0
         view.layer?.borderColor = NSColor.controlAccentColor.cgColor
         image.opacity = on ? 0.82 : 1
+    }
+}
+
+/// A phone-supplied extension alone never authorizes launching a downloaded file.
+enum ReceivedMedia {
+    @MainActor static func openOrReveal(_ url: URL) {
+        Task {
+            if await verified(url) { NSWorkspace.shared.open(url) }
+            else { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        }
+    }
+
+    private static func verified(_ url: URL) async -> Bool {
+        guard let type = UTType(filenameExtension: url.pathExtension),
+              (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return false }
+        if [.jpeg, .png, .heic, .gif, .tiff, .webP].contains(type),
+           let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let actual = CGImageSourceGetType(source) {
+            return actual as String == type.identifier && CGImageSourceGetCount(source) > 0
+        }
+        guard type == .mpeg4Movie || type == .quickTimeMovie else { return false }
+        let asset = AVURLAsset(url: url)
+        return (try? await asset.loadTracks(withMediaType: .video))?.isEmpty == false
     }
 }

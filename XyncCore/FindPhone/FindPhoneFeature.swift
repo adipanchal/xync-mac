@@ -15,14 +15,19 @@ public final class FindPhoneFeature: XyncFeature {
 
     public init() {}
 
+    public func selectionChanged() {
+        stopTimer?.cancel()
+        ringing = false
+    }
+
     public func attach(to server: XyncServer) { self.server = server }
 
     public func handle(_ message: any XyncMessage, payload: Data, from deviceId: String) -> FeatureResult { .notMine }
 
     /// Starts ringing the connected phone, or stops it when it's ringing.
     public func toggle() {
-        server?.queue.async { [self] in
-            guard let server, let phone = server.connectedPhones.first else { onFailed?("not_connected"); return }
+        server?.forSelection { [self] in
+            guard let server, let phone = server.selectedConnected else { onFailed?("not_connected"); return }
             let on = !ringing
             if on { ringing = true; scheduleStop() } else { stopTimer?.cancel(); ringing = false }
             Log.write("find phone: \(on ? "ring" : "stop")")

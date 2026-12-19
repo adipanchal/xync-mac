@@ -39,7 +39,9 @@ final class PeerConnection {
     private var timer: DispatchSourceTimer?
     private(set) var closeReason: String?
     /// An error is on its way out; nothing the phone still sends counts.
+    var lastSnapshot: SyncSnapshot?
     private var failing = false
+    var ready: Bool { phase == .paired && !failing && authenticated }
     private var pingsSent: [String: Date] = [:]
     /// Last measured round trip (ping → pong), ms.
     private(set) var rttMs: Int?
@@ -118,7 +120,7 @@ final class PeerConnection {
 
     /// Encrypted send (after the handshake).
     func send(_ m: any XyncMessage, payload: Data = Data()) {
-        guard phase != .closed, let tx else { return }
+        guard phase != .closed, !failing, let tx else { return }
         do {
             write(Framing.frame(try tx.seal(try Framing.encodeInner(m, payload: payload))))
         } catch {
@@ -146,11 +148,11 @@ final class PeerConnection {
     /// Send an error (encrypted if keys exist, plaintext otherwise) and close.
     func fail(_ code: String, _ message: String? = nil, reason: String) {
         guard !failing else { return }
-        failing = true
         let e = ErrorMsg(code: code, message: message)
         if tx != nil { send(e) } else { sendPlain(e) }
+        failing = true
         // let the error go out before cancelling
-        queue.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.close(reason) }
+        queue.asyncAfter(deadline: .now() + 0.2) { [self] in close(reason) }
     }
 
     // MARK: - Frames
@@ -220,7 +222,7 @@ final class PeerConnection {
                 case let e as ErrorMsg: close("phone error: \(e.code)")
                 case let r as PairRequest: startPairing(request: r)
                 case is SessionResume:
-                    server?.resumed(self)
+                    guard server?.resumed(self) == true else { close("revoked"); return }
                     startPaired()
                     notifyConnected()
                 default: fail("paused", "Disconnected on the Mac", reason: "disconnected by the user")
@@ -228,6 +230,7 @@ final class PeerConnection {
                 return
             }
             notifyConnected()
+            guard phase != .closed else { return }
             try handle(try Framing.decodeInner(plain))
 
         case .closed:
@@ -237,6 +240,7 @@ final class PeerConnection {
 
     /// `request`: the phone's pair.request that started it (held / paired phase), if any.
     private func startPairing(request: PairRequest? = nil) {
+        connectedNotified = false
         phase = .pairing
         localConfirmed = false
         remoteConfirmed = false
@@ -258,9 +262,10 @@ final class PeerConnection {
     private func phoneRequested(_ r: PairRequest) {
         guard phase == .pairing else { return }
         guard let proof = r.proof else { showCode(phoneAsked: true); return }
-        guard let k = keys, server?.checkQRProof(proof, transcript: k.transcript) == true else {
+        guard let k = keys, server?.checkQRProof(proof, transcript: k.transcript, connectionId: id) == true else {
             Log.write("conn \(remoteAddress): QR proof doesn't match (expired or wrong code)")
             send(PairReject(reason: "qr_invalid"))
+            failing = true
             queue.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.close("qr_invalid") }
             return
         }
@@ -272,11 +277,12 @@ final class PeerConnection {
     /// `phoneAsked`: the phone's pair.request (without proof) asked for the code; otherwise the 2 s fallback,
     /// which may still turn out to be a QR pairing and so is never refused.
     private func showCode(phoneAsked: Bool) {
-        guard phase == .pairing, !codeShown else { return }
+        guard !failing, phase == .pairing, !codeShown else { return }
         guard server?.pairingStarted(self) == true else {
             guard phoneAsked else { return }
             // another phone's code is on screen (§4.8)
             send(PairReject(reason: "busy"))
+            failing = true
             queue.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.close("busy: another code is on screen") }
             return
         }
@@ -286,22 +292,25 @@ final class PeerConnection {
     private func startPaired() {
         phase = .paired
         guard let server, let peer = peerHello else { return }
-        send(server.snapshot())
+        send(server.snapshot(for: peer.deviceId))
+    }
+
+    private func notifyConnected() {
+        guard !connectedNotified, phase == .paired, authenticated else { return }
+        guard let server, let peer = peerHello, server.connectionAuthenticated(self) else {
+            close("pairing revoked")
+            return
+        }
+        connectedNotified = true
         for p in server.queue(for: peer.deviceId).forResend() {
             p.sent = true
             send(p.message, payload: p.payload)
         }
     }
 
-    private func notifyConnected() {
-        guard !connectedNotified, phase == .paired, authenticated else { return }
-        connectedNotified = true
-        server?.connectionAuthenticated(self)
-    }
-
     func confirmPairing() {
         Log.write("conn \(remoteAddress): local confirm (phase=\(phase), already=\(localConfirmed), phone=\(remoteConfirmed))")
-        guard phase == .pairing, !localConfirmed else { return }
+        guard !failing, phase == .pairing, !localConfirmed else { return }
         localConfirmed = true
         send(PairConfirm())
         maybePaired()
@@ -311,12 +320,13 @@ final class PeerConnection {
     func rejectPairing() {
         guard phase == .pairing else { return }
         send(PairReject(reason: "user_rejected"))
+        failing = true
         queue.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.close("pairing rejected on the Mac") }
     }
 
     private func maybePaired() {
         guard phase == .pairing, localConfirmed, remoteConfirmed, let peer = peerHello else { return }
-        server?.paired(self, peer: peer)
+        guard !failing, server?.paired(self, peer: peer) == true else { close("pairing revoked"); return }
         startPaired()
         notifyConnected()
     }

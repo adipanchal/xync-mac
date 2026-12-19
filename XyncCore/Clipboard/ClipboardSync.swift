@@ -75,9 +75,16 @@ public final class ClipboardSync: XyncFeature {
     }
 
     /// Turn sync on/off (from the UI; any thread).
+    public func selectionChanged() {
+        last = nil
+        lastChangeCount = pasteboard.changeCount
+        server?.mutateState { $0.clipboardHistory = [] }
+    }
+
     public func setEnabled(_ on: Bool) {
         defaults.set(on, forKey: "clipboardSync")
         server?.queue.async { [self] in
+            if !on { selectionChanged() }
             lastChangeCount = pasteboard.changeCount // don't send what was copied while off
             server?.mutateState { $0.clipboardEnabled = on }
         }
@@ -100,7 +107,7 @@ public final class ClipboardSync: XyncFeature {
 
     public func handle(_ message: any XyncMessage, payload: Data, from deviceId: String) -> FeatureResult {
         guard let m = message as? ClipboardMsg else { return .notMine }
-        guard enabled, m.origin != server?.identity.deviceId, m.text.utf8.count <= Self.maxBytes,
+        guard enabled, server?.selectedDeviceId == deviceId, m.origin != server?.identity.deviceId, m.text.utf8.count <= Self.maxBytes,
               Self.hash(m.text) == m.hash, m.hash != last?.hash else { return .handled(nil) }
         last = Clip(text: m.text, hash: m.hash, ts: m.ts)
         pasteboard.write(m.text)
@@ -110,12 +117,13 @@ public final class ClipboardSync: XyncFeature {
     }
 
     public func contribute(to snapshot: inout SyncSnapshot) {
+        guard enabled else { snapshot.clipboard = nil; return }
         if let last { snapshot.clipboard = ClipboardView(hash: last.hash, ts: last.ts) }
     }
 
     /// §5.4 catch-up: send ours if it is newer (ties: the Mac wins).
     public func peerSnapshot(_ snapshot: SyncSnapshot, from deviceId: String) {
-        guard enabled, let mine = last else { return }
+        guard enabled, server?.selectedDeviceId == deviceId, let mine = last else { return }
         if let peer = snapshot.clipboard, peer.hash == mine.hash || peer.ts > mine.ts { return }
         server?.send(ClipboardMsg(text: mine.text, hash: mine.hash, origin: server?.identity.deviceId ?? "", ts: mine.ts), to: deviceId)
     }

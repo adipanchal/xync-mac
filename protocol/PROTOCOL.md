@@ -56,10 +56,10 @@ Example: `{"type":"ping","id":"6c0c5a59-6f1e-4d1f-9a43-0e6f1f2a7b10","ts":176443
   (52100 is inside macOS's ephemeral range 49152–65535, so an unrelated outgoing socket can
   occasionally hold it. The fallback is required, and the phone must always use the
   advertised port, never assume 52100.)
-* Bonjour/mDNS service type **`_xync._tcp`**, instance name = Mac's display name,
-  TXT record: `id=<macDeviceId>`, `v=<protocolVersion>`.
-* UDP beacon every **2 s** to `255.255.255.255:52101` **and** to the directed broadcast
-  address of every up IPv4 interface (e.g. `192.168.43.255`), so it also reaches the
+* Bonjour/mDNS service type **`_xync._tcp`**, with TXT entries `id=<macDeviceId>` and `v=<protocolVersion>`.
+  The Mac uses a generic device label outside pairing mode and its display name while pairing.
+* UDP beacon every **2 s** to port **52101** on the directed broadcast address of active
+  local Wi-Fi, Ethernet and sharing interfaces (e.g. `192.168.43.255`), so it also reaches the
   phone when the Mac is on the phone's hotspot. Payload (UTF-8 JSON, one datagram):
 
   ```json
@@ -297,11 +297,15 @@ While the Mac is in pairing mode it shows a QR code. Scanning it lets the phone 
 comparing codes, and connect even when discovery doesn't work. It is **stronger** than the 6-digit
 code: the phone checks the Mac's whole identity key, and the Mac checks a 128-bit secret.
 
-**The QR code** holds one URI (no spaces; `n` percent-encoded as UTF-8):
+**The QR code** contains plain text. The Mac displays the following prefix and query fields.
+The phone decodes the fields as UTF-8 and percent-decodes `n`.
 
 ```
-xync://pair?v=1&id=<macDeviceId>&n=<name>&k=<identityPub>&s=<secret>&a=<host:port>[,<host:port>…]
+Xync Pair v=1&id=<macDeviceId>&n=<name>&k=<identityPub>&s=<secret>&a=<host:port>[,<host:port>…]
 ```
+
+The scanner also accepts the original `xync://pair?` prefix inside Xync for compatibility.
+The reference tools use that form. Older phone builds can still pair by comparing the six digits.
 
 | Param | Meaning |
 |---|---|
@@ -314,8 +318,9 @@ xync://pair?v=1&id=<macDeviceId>&n=<name>&k=<identityPub>&s=<secret>&a=<host:por
 
 * The Mac makes a new `s` each time pairing mode starts, and forgets it when pairing mode ends
   (paired, cancelled, or the 120 s are up). A QR code therefore works once, and only while it is on screen.
-* An app that receives the URI from anywhere but its own scanner (for example the system camera)
-  asks the user before connecting.
+* Accept pairing secrets only from the scanner launched inside Xync. Never register
+  a system URL handler for pairing. Reserve the first valid proof for its connection
+  immediately and cancel every pending approval when the window ends.
 
 **Phone**, after scanning:
 
@@ -700,12 +705,11 @@ sender continues from that offset. On `file.accept`, the sender drops its in-fli
   session). It acks `mirror.start` once frames flow, `ok:false, error:"rejected"` if the user
   declines, `busy` if it is already mirroring (the Mac then sends `mirror.stop` and tries once more:
   it may be a session from before a reconnect). Android 14+: capture runs in a foreground
-  service of type `mediaProjection`. If the consent screen can't be opened from the
-  background, the phone shows a notification "Tap to mirror".
-  With the optional one-time grant `adb shell appops set com.theadidev.xync PROJECT_MEDIA allow`
-  Android answers the consent request itself. Starting with no tap on the phone also needs the
-  `WRITE_SECURE_SETTINGS` grant below: Android blocks background activity starts unless Xync's
-  accessibility service is on.
+  service of type `mediaProjection`. The user taps the request notification to launch
+  Android's capture prompt. Stop, disconnect, a change of pairing or a 60-second
+  timeout invalidates the pending approval. Each callback must match the live request.
+  With remote control set to Off, the phone advertises view-only access and ignores
+  all input even if Accessibility remains bound.
 * **Size:** the shorter side ≤ `maxHeight` (default 1080) and the longer side ≤ 1920, aspect
   kept, both multiples of 16. Portrait 1080×2340 → 880×1920.
 * **Rate:** up to `fps` (default 30); a still screen produces few frames. Keyframe every 2 s

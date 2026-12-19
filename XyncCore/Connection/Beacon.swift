@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-/// UDP beacon every 2 s to 255.255.255.255:52101 and every interface's directed broadcast
+/// UDP beacon every 2 s to port 52101 via local directed broadcasts
 /// (PROTOCOL.md §2.1) — the fallback for networks that block mDNS, and how the phone finds the
 /// Mac on its hotspot.
 final class Beacon {
@@ -50,9 +50,9 @@ final class Beacon {
         }
     }
 
-    /// 255.255.255.255 plus the broadcast address of every up, non-loopback IPv4 interface.
+    /// Advertise only on active local Wi-Fi, Ethernet and sharing interfaces.
     static func broadcastTargets() -> [in_addr] {
-        var out = [in_addr(s_addr: INADDR_BROADCAST)]
+        var out: [in_addr] = []
         var ifap: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifap) == 0, let first = ifap else { return out }
         defer { freeifaddrs(ifap) }
@@ -62,6 +62,8 @@ final class Beacon {
             guard flags & IFF_UP != 0, flags & IFF_BROADCAST != 0, flags & IFF_LOOPBACK == 0,
                   let a = i.ifa_addr, a.pointee.sa_family == sa_family_t(AF_INET),
                   let b = i.ifa_dstaddr else { continue }
+            let name = String(cString: i.ifa_name)
+            guard name.hasPrefix("en") || name.hasPrefix("bridge") else { continue }
             let bc = b.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
             if bc.s_addr != 0, !out.contains(where: { $0.s_addr == bc.s_addr }) { out.append(bc) }
         }

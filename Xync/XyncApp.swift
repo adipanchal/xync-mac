@@ -26,6 +26,7 @@ struct XyncApp: App {
             set: { if !model.showSetup { showInMenuBar = $0 } } // ⌘-dragged out of the menu bar
         )) {
             MenuView()
+                .id(model.state.selectionID)
                 .environmentObject(model)
         }
         .menuBarExtraStyle(.window)
@@ -109,9 +110,14 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async { MainActor.assumeIsolated { photoLibrary.set(l) } }
         }
         photos.onThumbs = { [photoLibrary] data, large in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let images = PhotosModel.decode(data)
-                DispatchQueue.main.async { MainActor.assumeIsolated { photoLibrary.add(images, large: large) } }
+            DispatchQueue.main.async {
+                let generation = photoLibrary.generation
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let images = PhotosModel.decode(data)
+                    DispatchQueue.main.async {
+                        if generation == photoLibrary.generation { photoLibrary.add(images, large: large) }
+                    }
+                }
             }
         }
         photos.onMissing = { [photoLibrary] ids in
@@ -173,6 +179,13 @@ final class AppModel: ObservableObject {
 
     private func update(_ s: XyncState) {
         let hadPhones = !state.phones.isEmpty
+        if state.selectionID != s.selectionID {
+            composeTo = nil
+            phoneScreen = nil
+            phoneWallpaper = nil
+            photoLibrary.reset()
+            contactPhotos.reset()
+        }
         state = s
         // the last phone was removed (not the empty list before the saved phones load at launch)
         if hadPhones, s.phones.isEmpty, !showSetup { showSetup = true }
@@ -182,7 +195,7 @@ final class AppModel: ObservableObject {
         mirrorWindow.update(s.mirror, phoneName: connectedPhone?.name ?? "Phone", screen: phoneScreen)
     }
 
-    var connectedPhone: XyncState.Phone? { state.phones.first { $0.connected } }
+    var connectedPhone: XyncState.Phone? { state.selectedPhone.flatMap { $0.connected ? $0 : nil } }
 
     /// Opens the "Xync" window without a SwiftUI environment (launch, URL hooks): SwiftUI lists
     /// every Window scene in the app's Window menu, so we trigger that item.
@@ -389,8 +402,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !files.isEmpty else { continue }
             Log.write("send link: \(files.count) file(s) from \(fromShareExtension ? "the share extension" : "another app or a web page")")
             MainActor.assumeIsolated {
-                guard fromShareExtension || Self.confirmSend(files) else { Log.write("send link: cancelled"); return }
-                AppModel.shared.files.send(files)
+                let state = AppModel.shared.state
+                guard let phone = state.selectedPhone else { return }
+                guard fromShareExtension || Self.confirmSend(files, phone: phone.name) else { Log.write("send link: cancelled"); return }
+                AppModel.shared.files.send(files, selection: state.selectionID)
             }
         }
     }
@@ -414,9 +429,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// "Send these files to <phone>?" for a link that didn't come from the share extension.
-    @MainActor private static func confirmSend(_ files: [URL]) -> Bool {
-        let phone = AppModel.shared.state.phones.first { $0.connected }?.name ?? AppModel.shared.state.phones.last?.name
-        guard let phone else { return false } // nothing paired: nothing to send to
+    @MainActor private static func confirmSend(_ files: [URL], phone: String) -> Bool {
         let names = files.prefix(5).map { "\u{2022} " + $0.lastPathComponent }
             + (files.count > 5 ? ["and \(files.count - 5) more"] : [])
         let alert = NSAlert()

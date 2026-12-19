@@ -1,3 +1,4 @@
+import Security
 @testable import XyncCore
 import XCTest
 
@@ -96,7 +97,7 @@ final class LicenseManagerTests: XCTestCase {
     private let storage = MemoryLicenseStorage()
 
     private func activation(product: String = "pdt_xync", instance: String = "lki_1") -> String {
-        #"{"id":"\#(instance)","business_id":"bus","name":"Mac","license_key_id":"lic","created_at":"2026-12-05T00:00:00Z","product":{"product_id":"\#(product)","name":"Xync Yearly"},"customer":{"customer_id":"c","name":"Ada","email":"ada@example.com"}}"#
+        #"{"id":"\#(instance)","business_id":"bus","name":"Mac","license_key_id":"lic","created_at":"2026-12-05T00:00:00Z","product":{"product_id":"\#(product)","name":"Xync for Mac – Lifetime"},"customer":{"customer_id":"c","name":"Ada","email":"ada@example.com"}}"#
     }
 
     private func manager(products: Set<String> = ["pdt_xync"], test: Bool = false) -> LicenseManager {
@@ -169,18 +170,76 @@ final class LicenseManagerTests: XCTestCase {
         XCTAssertTrue(StubDodo.calls.isEmpty)
     }
 
-    func testDebugBuildFallsBackToTestMode() async throws {
+    private let lifetimeTestId = "pdt_0NuPkXatQHJLOaMcpK938"
+
+    func testLiveLifetimeCheckoutAndActivation() async throws {
+        let live = "pdt_0NuPowHS7Nf2aluqVfgMi"
+        XCTAssertEqual(LicenseConfig.liveCheckout.absoluteString, "https://checkout.dodopayments.com/buy/\(live)?quantity=1")
+        #if DEBUG
+        XCTAssertTrue(LicenseConfig.productIds.isEmpty)
+        XCTAssertEqual(LicenseConfig.buyURL.host, "localhost")
+        #else
+        XCTAssertEqual(LicenseConfig.productIds, [live])
+        XCTAssertTrue(LicenseConfig.testProductIds.isEmpty)
+        XCTAssertEqual(LicenseConfig.buyURL, LicenseConfig.liveCheckout)
+        #endif
+        let m = manager(products: [LicenseConfig.liveProductId])
+        let response = activation(product: live)
+        StubDodo.handler = { _ in (201, response) }
+        try await m.activate("LIVE-KEY")
+        XCTAssertEqual(StubDodo.calls.map(\.host), ["live.dodopayments.com"])
+        XCTAssertEqual(m.status.license?.productId, live)
+        XCTAssertEqual(m.status.license?.testMode, false)
+        XCTAssertEqual(manager(products: [live]).status.license?.productId, live)
+    }
+
+    func testLiveCheckoutRefusesSandboxProducts() async {
+        let m = manager(products: [LicenseConfig.liveProductId])
+        let response = activation(product: lifetimeTestId)
+        StubDodo.handler = { c in c.path == "/licenses/activate" ? (201, response) : (200, "{}") }
+        do { try await m.activate("TEST-KEY"); XCTFail("activated") }
+        catch { XCTAssertEqual(error as? LicenseError, .wrongProduct) }
+        XCTAssertEqual(StubDodo.calls.map(\.host), ["live.dodopayments.com", "live.dodopayments.com"])
+        XCTAssertNil(storage.record?.license)
+    }
+
+    #if DEBUG
+    func testLifetimeCheckoutActivatesOnlyOnTestHost() async throws {
         let m = manager(products: [], test: true)
-        StubDodo.handler = { [self] c in c.host == "test.dodopayments.com" ? (201, activation()) : (404, "{}") }
+        let response = activation(product: lifetimeTestId)
+        StubDodo.handler = { _ in (201, response) }
         try await m.activate("TEST-KEY")
-        XCTAssertEqual(StubDodo.calls.map(\.host), ["live.dodopayments.com", "test.dodopayments.com"])
+        XCTAssertEqual(StubDodo.calls.map(\.host), ["test.dodopayments.com"])
         XCTAssertEqual(m.status.license?.testMode, true)
+        XCTAssertEqual(manager(products: [], test: true).status.license?.productId, lifetimeTestId)
+        XCTAssertNil(manager(products: [lifetimeTestId], test: false).status.license)
         StubDodo.calls = []
         StubDodo.handler = { _ in (200, #"{"valid":true}"#) }
         let ok1 = await m.check()
         XCTAssertTrue(ok1)
-        XCTAssertEqual(StubDodo.calls.first?.host, "test.dodopayments.com", "checks go to the mode it was activated in")
+        try await m.deactivate()
+        XCTAssertEqual(StubDodo.calls.map(\.host), ["test.dodopayments.com", "test.dodopayments.com"])
     }
+
+    func testDebugBuildFallsBackToTestModeWhenLiveIsConfigured() async throws {
+        let m = manager(test: true)
+        let response = activation(product: lifetimeTestId)
+        StubDodo.handler = { c in c.host == "test.dodopayments.com" ? (201, response) : (404, "{}") }
+        try await m.activate("TEST-KEY")
+        XCTAssertEqual(StubDodo.calls.map(\.host), ["live.dodopayments.com", "test.dodopayments.com"])
+        XCTAssertEqual(m.status.license?.testMode, true)
+    }
+
+    func testDebugBuildRefusesOtherTestProducts() async {
+        let m = manager(products: [], test: true)
+        let response = activation(product: "pdt_other")
+        StubDodo.handler = { c in c.path == "/licenses/activate" ? (201, response) : (200, "{}") }
+        do { try await m.activate("K"); XCTFail("activated") } catch { XCTAssertEqual(error as? LicenseError, .wrongProduct) }
+        XCTAssertEqual(StubDodo.calls.map(\.path), ["/licenses/activate", "/licenses/deactivate"])
+        XCTAssertTrue(StubDodo.calls.allSatisfy { $0.host == "test.dodopayments.com" })
+        XCTAssertNil(storage.record?.license)
+    }
+    #endif
 
     func testRefundedKeyLocksAfterTheTrialAndCheckAgainRestoresIt() async throws {
         let m = manager()
@@ -230,5 +289,38 @@ final class LicenseManagerTests: XCTestCase {
         XCTAssertEqual(StubDodo.calls.last?.path, "/licenses/deactivate")
         XCTAssertNil(storage.record?.license)
         XCTAssertEqual(m.status, .trial(endsAt: clock + 14 * 86400, daysLeft: 14))
+    }
+}
+
+final class KeychainMigrationTests: XCTestCase {
+    func testMigratesOnlyAfterVerifiedReadback() throws {
+        let suite = "xync-tests-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let record = LicenseRecord(trialStart: date, license: LicenseInfo(key: "synthetic", instanceId: "id",
+            macId: "mac", customerEmail: "a@example.invalid", activatedAt: date, lastValidated: date))
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        let data = try encoder.encode(record)
+        defaults.set(data, forKey: "licenseRecord")
+        var fields = [kSecAttrGeneric as String: data, kSecValueData as String: Data()]
+        var dropWrites = true
+        let store = KeychainLicenseStorage(defaults: defaults, read: { (errSecSuccess, fields) }, write: { updates in
+            if !dropWrites {
+                for (k, value) in updates { fields[k] = value as? Data }
+            }
+            return errSecSuccess
+        })
+        XCTAssertEqual(store.load(), record)
+        XCTAssertEqual(defaults.data(forKey: "licenseRecord"), data)
+        XCTAssertEqual(fields[kSecAttrGeneric as String], data)
+        dropWrites = false
+        XCTAssertEqual(store.load(), record)
+        XCTAssertEqual(fields[kSecAttrGeneric as String], Data())
+        XCTAssertNil(defaults.object(forKey: "licenseRecord"))
+        XCTAssertEqual(store.load(), record)
+        XCTAssertTrue(store.save(record))
+        XCTAssertNil(defaults.object(forKey: "licenseRecord"))
     }
 }

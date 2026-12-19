@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the official Xync (Release, universal: Apple silicon + Intel, with the trial and license: XYNC_OFFICIAL) and packs it into build/Xync-<version>.dmg: a drag-to-Applications window on
+# Local builds produce Xync-local-<version>.dmg. Only release.sh supplies a notarized app for distribution on
 # the setup wizard's galaxy. `--no-build` packs the Release app that's already built; `--app PATH`
 # packs that app instead (scripts/release.sh: the Developer ID-signed, notarized one).
 set -euo pipefail
@@ -14,7 +14,7 @@ if [[ "${1:-}" == "--app" ]]; then
 elif [[ "${1:-}" != "--no-build" ]]; then
   echo "== building Xync (Release)"
   if ! xcodebuild -project Xync.xcodeproj -scheme Xync -derivedDataPath build/DerivedData -configuration Release \
-      -destination 'generic/platform=macOS' build SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) XYNC_OFFICIAL' >"$out/build.log" 2>&1; then
+      -destination 'generic/platform=macOS' build >"$out/build.log" 2>&1; then
     grep -E "error:" "$out/build.log" | head -20; echo "build FAILED (full log: $out/build.log)"; exit 1
   fi
 fi
@@ -31,7 +31,8 @@ if [[ ! -x "$venv/bin/dmgbuild" ]]; then
   python3 -m venv "$venv"
   "$venv/bin/pip" install -q dmgbuild
 fi
-dmg="build/Xync-$version.dmg"
+dmg="build/Xync-local-$version.dmg"
+if [[ "${1:-}" == "--app" ]]; then dmg="build/Xync-$version.dmg"; fi
 rm -f "$dmg"
 "$venv/bin/dmgbuild" -s scripts/dmg/settings.py -D app="$app" -D background="$out/background.tiff" "Xync" "$dmg"
 hdiutil verify "$dmg" >/dev/null

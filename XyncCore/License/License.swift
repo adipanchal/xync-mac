@@ -13,14 +13,20 @@ public enum LicenseConfig {
     /// How often a licensed Mac re-checks its key while it can reach the internet.
     public static let checkEvery: TimeInterval = 24 * 3600
 
-    /// The products a key may belong to: the `product_id` (pdt_…) of every Xync product in the Dodo
-    /// dashboard (the lifetime license, in test and live mode). Dodo's license endpoints accept
-    /// keys from *any* Dodo store, so without this check a key from someone else's store would work.
-    /// Empty: debug builds accept any product, release builds refuse every key.
-    public static let productIds: Set<String> = []
+    /// Keep the checkout and the product accepted by the licensing client in sync.
+    public static let liveProductId = "pdt_0NuPowHS7Nf2aluqVfgMi"
+    public static let liveCheckout = URL(string: "https://checkout.dodopayments.com/buy/\(liveProductId)?quantity=1")!
 
-    /// Where "Buy Xync" goes: the pricing on the website.
-    public static let buyURL = URL(string: "https://adipanchal.github.io/xync-web/#pricing")!
+    #if DEBUG
+    public static let productIds: Set<String> = []
+    public static let testProductIds: Set<String> = ["pdt_0NuPkXatQHJLOaMcpK938"]
+    /// The development site adds the return URL for the test checkout.
+    public static let buyURL = URL(string: "http://localhost:5173/#pricing")!
+    #else
+    public static let productIds: Set<String> = [liveProductId]
+    public static let testProductIds: Set<String> = []
+    public static let buyURL = liveCheckout
+    #endif
 }
 
 /// A key activated on this Mac.
@@ -103,68 +109,112 @@ public enum LicenseStatus: Equatable, Sendable {
 
 public protocol LicenseStorage: AnyObject {
     func load() -> LicenseRecord?
-    func save(_ record: LicenseRecord)
+    @discardableResult func save(_ record: LicenseRecord) -> Bool
 }
 
 public final class MemoryLicenseStorage: LicenseStorage {
     public var record: LicenseRecord?
     public init(_ record: LicenseRecord? = nil) { self.record = record }
     public func load() -> LicenseRecord? { record }
-    public func save(_ record: LicenseRecord) { self.record = record }
+    @discardableResult public func save(_ record: LicenseRecord) -> Bool { self.record = record; return true }
 }
 
-/// One login-Keychain item, so the trial survives deleting the app and its preferences.
-/// The record sits in the item's attributes, not its secret data: macOS lets a rebuilt (re-signed)
-/// app read and update attributes without a password prompt. The item is never deleted (a rebuilt
-/// app may not delete what an older build created), only updated. A copy in UserDefaults covers a
-/// Keychain that can't be read; the earlier trial start of the two wins.
+/// Store the record in the protected password field. Read old metadata only for migration.
 public final class KeychainLicenseStorage: LicenseStorage {
-    private let service = "com.theadidev.xync.mac.license"
-    private let account = "license"
-    private let defaultsKey = "licenseRecord"
+    // Debug trials and activations must never replace a customer's saved license.
+    #if DEBUG
+    private static let service = "com.theadidev.xync.mac.license.test"
+    private static let legacyKey = "licenseRecord.test"
+    #else
+    private static let service = "com.theadidev.xync.mac.license"
+    private static let legacyKey = "licenseRecord"
+    #endif
+    private let defaultsKey: String
     private let defaults: UserDefaults
+    private let readItem: () -> (OSStatus, [String: Any])
+    private let writeItem: ([String: Any]) -> OSStatus
+    private var writable = false
 
-    public init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+    public convenience init(defaults: UserDefaults = .standard) {
+        let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.service, kSecAttrAccount as String: "license"]
+        self.init(defaults: defaults, defaultsKey: Self.legacyKey, read: {
+            var q = base
+            q[kSecReturnData as String] = true
+            q[kSecReturnAttributes as String] = true
+            q[kSecMatchLimit as String] = kSecMatchLimitOne
+            var out: CFTypeRef?
+            let status = SecItemCopyMatching(q as CFDictionary, &out)
+            return (status, out as? [String: Any] ?? [:])
+        }, write: { fields in
+            let status = SecItemUpdate(base as CFDictionary, fields as CFDictionary)
+            if status != errSecItemNotFound { return status }
+            var item = base.merging(fields) { _, value in value }
+            item[kSecAttrLabel as String] = "Xync license"
+            return SecItemAdd(item as CFDictionary, nil)
+        })
+    }
 
-    private var base: [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+    init(defaults: UserDefaults, defaultsKey: String = "licenseRecord", read: @escaping () -> (OSStatus, [String: Any]),
+         write: @escaping ([String: Any]) -> OSStatus) {
+        self.defaults = defaults
+        self.defaultsKey = defaultsKey
+        readItem = read
+        writeItem = write
     }
 
     public func load() -> LicenseRecord? {
-        var q = base
-        q[kSecReturnAttributes as String] = true
-        q[kSecMatchLimit as String] = kSecMatchLimitOne
-        var out: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &out)
-        let attrs = out as? [String: Any]
-        var fromKeychain = (attrs?[kSecAttrGeneric as String] as? Data).flatMap { try? Self.decoder.decode(LicenseRecord.self, from: $0) }
-        // an item without a readable record still tells when the trial began
-        if fromKeychain == nil, let created = attrs?[kSecAttrCreationDate as String] as? Date { fromKeychain = LicenseRecord(trialStart: created) }
-        if status != errSecSuccess, status != errSecItemNotFound { Log.write("license: Keychain read failed (\(status))") }
-        let fromDefaults = defaults.data(forKey: defaultsKey).flatMap { try? Self.decoder.decode(LicenseRecord.self, from: $0) }
-        guard var r = fromKeychain ?? fromDefaults else { return nil }
-        if let d = fromDefaults {
-            r.trialStart = min(r.trialStart, d.trialStart)
-            r.lastSeen = max(r.lastSeen, d.lastSeen)
-            if r.license == nil { r.license = d.license }
+        let (status, fields) = readItem()
+        writable = false
+        let unavailable = LicenseRecord(trialStart: .distantPast)
+        guard status == errSecSuccess || status == errSecItemNotFound else { return unavailable }
+        func decode(_ bytes: Data?) -> LicenseRecord? {
+            bytes.flatMap { try? Self.decoder.decode(LicenseRecord.self, from: $0) }
         }
-        return r
+        let data = fields[kSecValueData as String] as? Data ?? Data()
+        let legacy = fields[kSecAttrGeneric as String] as? Data ?? Data()
+        let backup = decode(defaults.data(forKey: defaultsKey))
+        var record = decode(data)
+        guard data.isEmpty || record != nil else { return unavailable }
+        if record == nil {
+            record = decode(legacy)
+            guard legacy.isEmpty || record != nil else { return unavailable }
+            if record == nil, let created = fields[kSecAttrCreationDate as String] as? Date {
+                record = LicenseRecord(trialStart: created)
+            }
+        }
+        writable = true
+        if let backup {
+            // A legacy preference alone must never grant a paid entitlement.
+            if record == nil { record = LicenseRecord(trialStart: backup.trialStart) }
+            if var merged = record {
+                merged.trialStart = min(merged.trialStart, backup.trialStart)
+                merged.lastSeen = max(merged.lastSeen, backup.lastSeen)
+                if data.isEmpty, merged.license == nil {
+                    merged.license = backup.license
+                    merged.license?.lastValidated = .distantPast
+                }
+                record = merged
+            }
+        }
+        if let record, data.isEmpty || !legacy.isEmpty || backup != nil { save(record) }
+        return record
     }
 
-    public func save(_ record: LicenseRecord) {
-        guard let data = try? Self.encoder.encode(record) else { return }
-        defaults.set(data, forKey: defaultsKey)
-        let update = SecItemUpdate(base as CFDictionary, [kSecAttrGeneric as String: data] as CFDictionary)
-        if update == errSecItemNotFound {
-            var q = base
-            q[kSecValueData as String] = Data()
-            q[kSecAttrGeneric as String] = data
-            q[kSecAttrLabel as String] = "Xync license"
-            let add = SecItemAdd(q as CFDictionary, nil)
-            if add != errSecSuccess { Log.write("license: Keychain add failed (\(add))") }
-        } else if update != errSecSuccess {
-            Log.write("license: Keychain update failed (\(update))")
+    @discardableResult
+    public func save(_ record: LicenseRecord) -> Bool {
+        guard writable else { return false }
+        var stored = record
+        stored.license?.customerName = nil
+        guard let data = try? Self.encoder.encode(stored),
+              writeItem([kSecValueData as String: data]) == errSecSuccess else { return false }
+        let (status, fields) = readItem()
+        guard status == errSecSuccess, fields[kSecValueData as String] as? Data == data else { return false }
+        if let legacy = fields[kSecAttrGeneric as String] as? Data, !legacy.isEmpty {
+            guard writeItem([kSecAttrGeneric as String: Data()]) == errSecSuccess else { return false }
         }
+        defaults.removeObject(forKey: defaultsKey)
+        return true
     }
 
     private static let encoder: JSONEncoder = { let e = JSONEncoder(); e.dateEncodingStrategy = .secondsSince1970; return e }()
@@ -187,6 +237,7 @@ public enum LicenseError: LocalizedError, Equatable {
     case inactive
     case limitReached
     case wrongProduct
+    case storageUnavailable
     case notConfigured
     case offline(String)
     case server(Int)
@@ -198,6 +249,7 @@ public enum LicenseError: LocalizedError, Equatable {
         case .inactive: return "That license key isn't active. It may have been refunded or disabled."
         case .limitReached: return "That license key is already in use on as many Macs as it allows. Deactivate it on another Mac first."
         case .wrongProduct: return "That license key isn't for Xync."
+        case .storageUnavailable: return "Xync could not save the license. Check Keychain access and reopen Xync."
         case .notConfigured: return "This build of Xync can't activate licenses yet."
         case .offline(let why): return "Couldn't reach the license server. Check your internet connection and try again. (\(why))"
         case .server(let code): return "The license server had a problem (\(code)). Try again in a moment."

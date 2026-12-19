@@ -12,6 +12,7 @@ public enum Log {
     }()
 
     public static func write(_ message: String) {
+        #if DEBUG
         NSLog("[Xync] %@", message)
         let line = "\(formatter.string(from: Date())) \(message)\n"
         queue.async {
@@ -27,5 +28,6 @@ public enum Log {
                 try? Data(line.utf8).write(to: url)
             }
         }
+        #endif
     }
 }
