@@ -28,7 +28,7 @@ icon_size = 128
 text_size = 13
 label_pos = "bottom"
 arrange_by = None
-hide_extensions = [appname]  # "Xync", not "Xync.app"
+# Leave the app untouched. Hiding the extension sets FinderInfo and breaks strict code signing checks.
 icon_locations = {
     appname: (170, 236),
     "Applications": (490, 236),
