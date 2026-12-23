@@ -95,7 +95,7 @@ Example: `{"type":"ping","id":"6c0c5a59-6f1e-4d1f-9a43-0e6f1f2a7b10","ts":176443
   A connection that ends in `not_paired` (or any other error before pairing) does **not**
   reset it, so a rejected phone backs off instead of retrying every second.
 * **Refused** (`not_paired`, `paused` or `unlicensed`): beacons don't trigger a retry. The phone tries every 5 s
-  for 5 minutes (so "Pair new phone", "Connect" or a license on the Mac works without touching the phone),
+  for 5 minutes (so "Connect a phone", "Connect" or a license on the Mac works without touching the phone),
   then every 30 s. A network change or the user tapping Reconnect tries at once.
 * After a `version_mismatch`, stop reconnecting until a beacon/TXT advertises a matching
   `v`, or the user taps Retry.
@@ -245,7 +245,7 @@ After hellos, each side classifies the peer **on its own**:
   switch to a pairing session (show the code, require the user to confirm).
 * In a pairing session only `pair.*`, `ping`, `pong`, `error` are processed. Anything
   else is ignored.
-* Pairing mode: Mac → turned on by "Pair new phone", lasts 120 s. Phone → on whenever it
+* Pairing mode: Mac → turned on by "Connect a phone", lasts 120 s. Phone → on whenever it
   has no paired Mac, or when the user taps "Pair".
 
 ### 4.8 Pairing
@@ -556,7 +556,11 @@ Direction: **P→M** phone to Mac, **M→P** Mac to phone, **both**. All message
 | `file.reject` | both | `fileId`, `reason?` |
 | `file.chunk` | both | `fileId`, `offset`, `payloadSize` + raw bytes |
 | `file.done` | both | `fileId`, `sha256` (hex, whole file) |
-| `file.cancel` | both | `fileId`, `reason?` (either side aborts; delete partial data) |
+| `file.cancel` | both | `fileId`, `reason?`, `pullId?` (either side aborts and deletes partial data) |
+
+If the phone cancels a queued item before its first offer, it includes the original
+`fs.pull` or `media.pull` request ID in `pullId`. The Mac counts that item as failed.
+For an item already offered, the receiver knows the pull from the offer.
 
 Transfer:
 
@@ -571,8 +575,8 @@ Transfer:
    and moves the file into place, or acks `ok:false, error:"sha256_mismatch"` and deletes it.
 
 **Resume:** after a reconnect the sender re-sends `file.offer` (new message `id`, **same
-`fileId`**) for every unfinished outgoing transfer that had been accepted (an offer that was
-never acked is simply retried by the action queue). A receiver that has partial data for
+`fileId`**) for each interrupted transfer, including an acknowledged offer still waiting
+for acceptance. The action queue retries unacknowledged offers. A receiver that has partial data for
 that `fileId` replies `file.accept {offset: bytesWritten}` without asking the user; the
 sender continues from that offset. On `file.accept`, the sender drops its in-flight state for that file and starts from `offset`.
 

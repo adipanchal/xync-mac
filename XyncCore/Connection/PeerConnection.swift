@@ -61,7 +61,6 @@ final class PeerConnection {
         }
         return "\(connection.endpoint)"
     }
-    var remoteHost: String { String(remoteAddress.split(separator: ":").dropLast().joined(separator: ":")) }
 
     init(connection: NWConnection, queue: DispatchQueue, server: XyncServer, identity: IdentityStore) {
         self.connection = connection
@@ -185,7 +184,8 @@ final class PeerConnection {
                 fail("handshake_failed", "hello does not match hello.commit", reason: "commit mismatch")
                 return
             }
-            guard h.platform == "android", Data(base64Encoded: h.identityPub)?.count == 32 else {
+            guard h.platform == "android", isProtocolId(h.deviceId), h.deviceId != identity.deviceId,
+                  Data(base64Encoded: h.identityPub)?.count == 32 else {
                 fail("handshake_failed", "invalid hello", reason: "invalid hello")
                 return
             }
@@ -202,7 +202,7 @@ final class PeerConnection {
             case .unlicensed:
                 fail("unlicensed", "Xync's trial on this Mac has ended", reason: "no license (trial over)")
             case .reject:
-                fail("not_paired", "This phone is not paired with this Mac. Click \"Pair new phone\" on the Mac.",
+                fail("not_paired", "This phone is not paired with this Mac. Click \"Connect a phone\" on the Mac.",
                      reason: "unknown phone '\(h.name)' (not in pairing mode)")
             }
 
@@ -217,10 +217,17 @@ final class PeerConnection {
                 close("decryption failed"); return
             }
             if !authenticated { authenticated = true }
+            let inbound = try Framing.decodeInner(plain)
+            if let e = inbound.message as? ErrorMsg { close("phone error: \(e.code)"); return }
+            // A known phone may have lost its record. Do not promote it or flush queued work
+            // before checking for its request to pair again.
+            if phase != .pairing, let r = inbound.message as? PairRequest {
+                server?.pairingRequested(self)
+                startPairing(request: r)
+                return
+            }
             if phase == .held {
-                switch try Framing.decodeInner(plain).message {
-                case let e as ErrorMsg: close("phone error: \(e.code)")
-                case let r as PairRequest: startPairing(request: r)
+                switch inbound.message {
                 case is SessionResume:
                     guard server?.resumed(self) == true else { close("revoked"); return }
                     startPaired()
@@ -231,7 +238,7 @@ final class PeerConnection {
             }
             notifyConnected()
             guard phase != .closed else { return }
-            try handle(try Framing.decodeInner(plain))
+            handle(inbound)
 
         case .closed:
             return
@@ -331,9 +338,7 @@ final class PeerConnection {
         notifyConnected()
     }
 
-    private func handle(_ inb: Framing.Inbound) throws {
-        if let e = inb.message as? ErrorMsg { close("phone error: \(e.code)"); return }
-
+    private func handle(_ inb: Framing.Inbound) {
         if phase == .pairing {
             switch inb.message {
             case is PairConfirm:
@@ -349,7 +354,6 @@ final class PeerConnection {
             return
         }
 
-        if let r = inb.message as? PairRequest { startPairing(request: r); return } // phone lost its pairing (§4.7)
         guard let m = inb.message, let server, let peer = peerHello else { return } // unknown type: ignore
 
         let policy = Policy.of(inb.type)

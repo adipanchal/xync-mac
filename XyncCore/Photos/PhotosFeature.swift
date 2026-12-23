@@ -39,10 +39,17 @@ public final class PhotosFeature: XyncFeature {
     private final class Pull {
         let dir: URL
         var expected: Int?
+        var remaining: ArraySlice<String>
+        var batchStart = 0
+        var batchSize = 0
         var saved: [URL] = []
         var failed = 0
         let completion: (Result<[URL], Error>) -> Void
-        init(dir: URL, completion: @escaping (Result<[URL], Error>) -> Void) { self.dir = dir; self.completion = completion }
+        init(dir: URL, ids: [String], completion: @escaping (Result<[URL], Error>) -> Void) {
+            self.dir = dir
+            self.remaining = ids[...]
+            self.completion = completion
+        }
     }
     private struct ListRequest { let id: String; let offset: Int; let reload: Bool }
 
@@ -150,18 +157,33 @@ public final class PhotosFeature: XyncFeature {
     public func pull(_ ids: [String], into dir: URL, selection: UUID? = nil, completion: @escaping (Result<[URL], Error>) -> Void = { _ in }) {
         server?.forSelection(selection, otherwise: { completion(.failure(PullError.phone("offline"))) }) { [self] in
             guard !ids.isEmpty else { completion(.success([])); return }
-            guard let server, let phone = server.selectedConnected else { completion(.failure(PullError.phone("offline"))); return }
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let m = MediaPull(mediaIds: Array(ids.prefix(500)))
-            pulls[m.id] = Pull(dir: dir, completion: completion)
+            var unique = Set<String>()
+            requestBatch(Pull(dir: dir, ids: ids.filter { unique.insert($0).inserted }, completion: completion))
+        }
+    }
+
+    // A selection can exceed the protocol's 500 IDs per request. Keep only one batch
+    // in flight and finish the original completion once, on the same phone selection.
+    private func requestBatch(_ pull: Pull) {
+        guard let server, let phone = server.selectedConnected else {
             lib.activePulls = pulls.count
             publish()
-            Log.write("photos: pulling \(m.mediaIds.count) items")
-            server.send(m, to: phone)
-            server.queue.asyncAfter(deadline: .now() + 15) { [weak self] in
-                guard let self, self.pulls[m.id]?.expected == nil else { return }
-                self.complete(m.id, .failure(PullError.timeout))
-            }
+            pull.completion(.failure(PullError.phone("offline")))
+            return
+        }
+        let m = MediaPull(mediaIds: Array(pull.remaining.prefix(500)))
+        pull.batchSize = m.mediaIds.count
+        pull.batchStart = pull.saved.count + pull.failed
+        pull.remaining = pull.remaining.dropFirst(pull.batchSize)
+        pull.expected = nil
+        pulls[m.id] = pull
+        lib.activePulls = pulls.count
+        publish()
+        server.send(m, to: phone)
+        server.queue.asyncAfter(deadline: .now() + 15) { [weak self] in
+            guard let self, let pending = self.pulls[m.id], pending.expected == nil else { return }
+            self.complete(m.id, .failure(PullError.timeout))
         }
     }
 
@@ -184,8 +206,13 @@ public final class PhotosFeature: XyncFeature {
         case let t as MediaThumbs: thumbs(t, payload)
         case let p as MediaPulling:
             guard let pull = pulls[p.refId] else { return .handled(nil) }
-            if let e = p.error { complete(p.refId, .failure(PullError.phone(e))); return .handled(nil) }
-            pull.expected = p.files
+            if let e = p.error, e != "not_found" {
+                complete(p.refId, .failure(PullError.phone(e))); return .handled(nil)
+            }
+            guard (0...pull.batchSize).contains(p.files), p.bytes >= 0 else {
+                complete(p.refId, .failure(PullError.phone("failed"))); return .handled(nil)
+            }
+            pull.expected = pull.batchStart + p.files
             Log.write("photos: pulling \(p.files) files, \(p.bytes) bytes")
             checkDone(p.refId)
         case is MediaChanged:
@@ -254,8 +281,8 @@ public final class PhotosFeature: XyncFeature {
         } else if r.offset == 0 {
             lib.items = Self.unique(l.items)
         } else {
-            let have = Set(lib.items.map(\.mediaId))
-            lib.items += l.items.filter { !have.contains($0.mediaId) }
+            var have = Set(lib.items.map(\.mediaId))
+            lib.items += l.items.filter { have.insert($0.mediaId).inserted }
         }
         lib.total = l.total
         lib.hasMore = l.hasMore
@@ -314,16 +341,25 @@ public final class PhotosFeature: XyncFeature {
         guard let r = inFlight.removeValue(forKey: t.refId) else { return }
         let p = r.large ? "l:" : "g:"
         for id in r.ids { asked.remove(p + id) } // received, missing or left out: free to ask again
+        defer { pump() }
+        guard t.size == (r.large ? "large" : "grid"),
+              let out = Self.splitThumbs(t, payload, requested: Set(r.ids)) else { return }
+        if !out.isEmpty { onThumbs?(out, r.large) }
+        if let m = t.missing, !m.isEmpty { missing.formUnion(m); onMissing?(m) }
+    }
+
+    static func splitThumbs(_ t: MediaThumbs, _ payload: Data, requested: Set<String>) -> [String: Data]? {
+        guard t.payloadSize == payload.count, payload.count <= 960 * 1024 else { return nil }
+        var remaining = requested
         var out: [String: Data] = [:]
         var at = payload.startIndex
         for th in t.thumbs {
-            guard th.length >= 0, at + th.length <= payload.endIndex else { break }
+            guard remaining.remove(th.mediaId) != nil, th.length > 0, th.length <= payload.endIndex - at else { return nil }
             out[th.mediaId] = payload.subdata(in: at..<(at + th.length))
             at += th.length
         }
-        if !out.isEmpty { onThumbs?(out, r.large) }
-        if let m = t.missing, !m.isEmpty { missing.formUnion(m); onMissing?(m) }
-        pump()
+        for id in t.missing ?? [] where remaining.remove(id) == nil { return nil }
+        return at == payload.endIndex ? out : nil
     }
 
     // MARK: pulls
@@ -341,6 +377,15 @@ public final class PhotosFeature: XyncFeature {
 
     private func checkDone(_ pullId: String) {
         guard let p = pulls[pullId], let expected = p.expected, p.saved.count + p.failed >= expected else { return }
+        if !p.remaining.isEmpty {
+            pulls[pullId] = nil
+            requestBatch(p)
+            return
+        }
+        if p.saved.isEmpty && p.failed == 0 {
+            complete(pullId, .failure(PullError.phone("not_found")))
+            return
+        }
         complete(pullId, p.failed > 0 ? .failure(PullError.someFailed(p.failed)) : .success(p.saved))
     }
 

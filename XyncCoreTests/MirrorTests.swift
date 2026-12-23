@@ -47,6 +47,7 @@ final class H264DecoderTests: XCTestCase {
         let d = H264Decoder()
         for (i, u) in units.prefix(10).enumerated() { d.decode(annexB: u, ptsUs: Int64(i)) }
         d.invalidate() // a new mirroring session with the same SPS/PPS
+        XCTAssertNil(d.dimensions)
         for (i, u) in units.prefix(10).enumerated() { XCTAssertTrue(d.decode(annexB: u, ptsUs: Int64(i))) }
         let end = Date().addingTimeInterval(3)
         while d.decodedFrames < 20, Date() < end { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
@@ -56,6 +57,14 @@ final class H264DecoderTests: XCTestCase {
     func testNalSplitting() {
         let nals = H264Decoder.nalUnits(Data([0, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 1, 0x65, 4, 5]))
         XCTAssertEqual(nals, [Data([0x67, 1, 2]), Data([0x68, 3]), Data([0x65, 4, 5])])
+    }
+
+    func testMirrorSizesAreBoundedInEitherOrientation() {
+        XCTAssertTrue(MirrorInfo.validSize(width: 880, height: 1920))
+        XCTAssertTrue(MirrorInfo.validSize(width: 1920, height: 880))
+        XCTAssertFalse(MirrorInfo.validSize(width: 320, height: 0))
+        XCTAssertFalse(MirrorInfo.validSize(width: Int.max, height: 640))
+        XCTAssertFalse(MirrorInfo.validSize(width: 1920, height: 1920))
     }
 }
 
@@ -147,6 +156,8 @@ final class MirrorInteropTests: XCTestCase {
         // the phone user stops sharing
         say("send mirror.stop reason=user_stopped")
         waitUntil(5, "stopped on phone") { state.mirror.status == .ended("Stopped on the phone") }
+        XCTAssertFalse(state.mirror.canControl)
+        XCTAssertEqual(state.mirror.width, 0)
 
         // start again, then the Mac closes the window
         let before = mirror.decoder.decodedFrames
@@ -162,5 +173,6 @@ final class MirrorInteropTests: XCTestCase {
         waitUntil(5, "streaming a third time") { state.mirror.status == .streaming }
         p.terminate()
         waitUntil(8, "noticed the phone is gone") { state.mirror.status == .ended("Connection lost") }
+        XCTAssertFalse(state.mirror.canControl)
     }
 }

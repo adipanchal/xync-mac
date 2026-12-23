@@ -4,16 +4,24 @@ import SwiftUI
 
 /// Floating window with the 6-digit code, shown even when the menu bar popover is closed.
 @MainActor
-final class PairingPanelController {
+final class PairingPanelController: NSObject, NSWindowDelegate {
     private var panel: NSPanel?
     private var shownFor: UUID?
+    private var rejectPrompt: ((UUID) -> Void)?
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        // Closing the title bar must release the code, just like the Cancel button.
+        if sender === panel, let shownFor { rejectPrompt?(shownFor) }
+        return true
+    }
 
     /// `confirm` / `reject` get the connection id of the code the panel shows (§4.8).
     func show(prompt: XyncState.PairingPrompt?, confirm: @escaping (UUID) -> Void, reject: @escaping (UUID) -> Void) {
         guard let prompt else {
-            panel?.close(); panel = nil; shownFor = nil
+            panel?.close(); panel = nil; shownFor = nil; rejectPrompt = nil
             return
         }
+        rejectPrompt = reject
         let view = PairingView(prompt: prompt, confirm: confirm, reject: reject)
         if let panel, shownFor == prompt.connectionId {
             (panel.contentView as? FirstClickHostingView<PairingView>)?.rootView = view
@@ -23,6 +31,7 @@ final class PairingPanelController {
         let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 280),
                         styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
         p.title = "Connect phone"
+        p.delegate = self
         p.titlebarAppearsTransparent = true
         p.isReleasedWhenClosed = false
         p.level = .floating
@@ -43,7 +52,7 @@ struct PairingView: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            Text("Connect \(prompt.phoneName)?").font(.title3.weight(.semibold))
+            Text("Connect \(prompt.phoneName)?").font(.title3.weight(.semibold)).lineLimit(1)
             Text("Make sure your phone shows the same number:").font(.callout).foregroundStyle(.secondary)
             Text(String(prompt.code.prefix(3)) + " " + String(prompt.code.suffix(3)))
                 .font(.system(size: 40, weight: .bold, design: .monospaced))

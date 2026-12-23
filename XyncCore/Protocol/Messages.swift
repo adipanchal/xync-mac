@@ -655,10 +655,12 @@ public struct FileCancel: XyncMessage {
     public var ts: Int64
     public var fileId: String
     public var reason: String?
+    public var pullId: String?
 
-    public init(fileId: String, reason: String? = nil, id: String = newId(), ts: Int64 = nowMs()) {
+    public init(fileId: String, reason: String? = nil, id: String = newId(), ts: Int64 = nowMs(), pullId: String? = nil) {
         self.fileId = fileId
         self.reason = reason
+        self.pullId = pullId
         self.id = id
         self.ts = ts
     }

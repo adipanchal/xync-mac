@@ -113,5 +113,10 @@ final class ClipboardInteropTests: XCTestCase {
         XCTAssertEqual(state.clipboardHistory.count, ClipboardSync.historyLimit)
         clipboard.clearHistory()
         waitUntil(5, "cleared") { state.clipboardHistory.isEmpty }
+        server.queue.sync {
+            var snap = SyncSnapshot(notifications: [], dnd: DndView(on: false))
+            clipboard.contribute(to: &snap)
+            XCTAssertNil(snap.clipboard)
+        }
     }
 }

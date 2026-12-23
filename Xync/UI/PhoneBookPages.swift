@@ -142,12 +142,12 @@ struct CallsPage: View {
         .onAppear {
             model.phoneBook.refreshRecents()
             // names, photos and favourites come from Contacts
-            if !pb.contactsLoaded { model.phoneBook.refreshContacts() }
+            if pb.contactsNeeded { model.phoneBook.refreshContacts() }
         }
         .onChange(of: model.connectedPhone?.id) { _, id in
             guard id != nil else { return }
             model.phoneBook.refreshRecents()
-            if !pb.contactsLoaded { model.phoneBook.refreshContacts() }
+            if pb.contactsNeeded { model.phoneBook.refreshContacts() }
         }
         .onChange(of: groups.first?.id, initial: true) { _, first in if selection == nil { selection = first } }
         // looking at the list (active window) = missed calls are seen, on the phone too
@@ -523,9 +523,9 @@ struct ContactsPage: View {
                     .help("Refresh").disabled(pb.loadingContacts)
             }
         }
-        .onAppear { if !pb.contactsLoaded { model.phoneBook.refreshContacts() } }
+        .onAppear { if pb.contactsNeeded { model.phoneBook.refreshContacts() } }
         .onChange(of: model.connectedPhone?.id) { _, id in // opened before the phone (re)connected
-            if id != nil && (!pb.contactsLoaded || pb.contactsError != nil) { model.phoneBook.refreshContacts() }
+            if id != nil && pb.contactsNeeded { model.phoneBook.refreshContacts() }
         }
         .onChange(of: pb.contacts.count) { _, _ in if selection == nil { selection = order.first?.key } }
         .onAppear { if selection == nil { selection = order.first?.key } }
@@ -912,9 +912,9 @@ struct PersonCard: View {
     /// The loaded calls with any of these numbers, newest first.
     private func history(_ numbers: [ContactNumber]) -> [CallLogEntry] {
         if let only { return [only] }
-        let keys = Set(numbers.map { String($0.number.filter(\.isNumber).suffix(10)) }).filter { !$0.isEmpty }
+        let keys = Set(numbers.map { SmsThread.addressKey($0.number) }).filter { !$0.isEmpty }
         return Array(model.state.phoneBook.recents.lazy
-            .filter { c in c.number.map { keys.contains(String($0.filter(\.isNumber).suffix(10))) } ?? false }
+            .filter { c in c.number.map { keys.contains(SmsThread.addressKey($0)) } ?? false }
             .prefix(Self.shownCalls))
     }
 
@@ -1104,10 +1104,11 @@ struct PersonAvatar: View {
     }
 }
 
-/// The contact that has this phone number (same last 10 digits), if any.
+/// Match the entire number, including any country code.
 func contactMatching(_ number: String?, in contacts: [Contact]) -> Contact? {
-    guard let n = number?.filter(\.isNumber).suffix(10), n.count >= 6 else { return nil }
-    return contacts.first { $0.numbers.contains { $0.number.filter(\.isNumber).suffix(10) == n } }
+    guard let number, number.filter(\.isNumber).count >= 6 else { return nil }
+    let key = SmsThread.addressKey(number)
+    return contacts.first { $0.numbers.contains { SmsThread.addressKey($0.number) == key } }
 }
 
 /// Contact photos from the phone (§6.10), decoded once, in memory only: small for lists, large for the card.

@@ -250,6 +250,8 @@ private struct LicenseSection: View {
                 } label: {
                     RowLabel(symbol: "checkmark.seal.fill", color: .green, title: "Licensed", value: l.productName ?? (l.testMode ? "Test mode" : nil))
                 }
+            case .storageUnavailable:
+                Button("Retry Keychain Access", action: license.retryStorage)
             case .checkNeeded, .expired:
                 LabeledContent {
                     Button("Enter Key…") { model.licenseSheet = "" }
@@ -278,7 +280,7 @@ private struct LicenseSection: View {
         case .licensed(let l):
             let who = [l.customerName, l.customerEmail.map { "(\($0))" }].compactMap { $0 }.joined(separator: " ")
             return (who.isEmpty ? "" : "Licensed to \(who). ") + "To move Xync to another Mac, deactivate it here first."
-        case .checkNeeded, .expired:
+        case .checkNeeded, .expired, .storageUnavailable:
             return license.status.lockedShort
         case .sourceBuild:
             return "You built Xync yourself, so it's free, with no trial and no key. It doesn't update itself: build the latest source to update. The copy from the website has a free trial, then a license, and updates itself."

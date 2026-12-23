@@ -24,6 +24,8 @@ struct PhotoViewer: View {
     @State private var hovering = false
     /// The video playing in place.
     @State private var playing: (id: String, player: AVPlayer)?
+    /// Callbacks may arrive after the user moved to another item or closed the viewer.
+    @State private var generation = UUID()
     /// The full-quality original, loaded once you zoom in.
     @State private var full: (id: String, image: NSImage)?
 
@@ -145,8 +147,9 @@ struct PhotoViewer: View {
 
     private func play() {
         let i = item
+        let request = generation
         actions.original(i) { url in
-            guard let url, item.mediaId == i.mediaId else { return }
+            guard let url, generation == request else { return }
             let p = AVPlayer(url: url)
             playing = (i.mediaId, p)
             p.play()
@@ -154,22 +157,24 @@ struct PhotoViewer: View {
     }
 
     private func stop() {
+        generation = UUID()
         playing?.player.pause()
         playing = nil
     }
 
     private func loadFull() {
         let i = item
+        let request = generation
         guard !i.video, full?.id != i.mediaId, i.size < 80_000_000, !lib.fetching.contains(i.mediaId) else { return }
         actions.original(i) { url in
-            guard let url else { return }
+            guard let url, generation == request else { return }
             DispatchQueue.global(qos: .userInitiated).async {
                 let opts = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
                             kCGImageSourceShouldCacheImmediately: true, kCGImageSourceThumbnailMaxPixelSize: 5000] as CFDictionary
                 guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
                       let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts) else { return }
                 let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-                DispatchQueue.main.async { full = (i.mediaId, img) }
+                DispatchQueue.main.async { if generation == request { full = (i.mediaId, img) } }
             }
         }
     }

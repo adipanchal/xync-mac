@@ -6,6 +6,7 @@ extension LicenseStatus {
     /// Headline while locked.
     var lockedTitle: String {
         switch self {
+        case .storageUnavailable: return "Xync can’t access your Keychain"
         case .checkNeeded: return "Xync needs to check your license"
         case .expired(let revoked?) where revoked.revoked: return "Your license is no longer active"
         default: return "Your free trial has ended"
@@ -14,6 +15,8 @@ extension LicenseStatus {
 
     var lockedDetail: String {
         switch self {
+        case .storageUnavailable:
+            return "Xync needs your login Keychain to read or save your trial or license. Unlock it and allow Xync access, then try again."
         case .checkNeeded:
             return "Xync couldn't reach the license server for \(LicenseConfig.offlineGraceDays) days. Connect this Mac to the internet, then check again."
         case .expired(let revoked?) where revoked.revoked:
@@ -26,6 +29,7 @@ extension LicenseStatus {
     /// The menu bar's one-line version.
     var lockedShort: String {
         switch self {
+        case .storageUnavailable: return "Allow Keychain access and try again."
         case .checkNeeded: return "Connect to the internet so Xync can check your license."
         case .expired(let revoked?) where revoked.revoked: return "Your license is no longer active."
         default: return "Buy a license to keep using your phone with this Mac."
@@ -53,8 +57,12 @@ struct TrialEndedView: View {
                 .font(.system(size: 14)).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true).frame(maxWidth: 440).padding(.top, 10)
             HStack(spacing: 12) {
-                Button("Enter License Key…") { model.licenseSheet = "" }
-                if needsCheck {
+                if status != .storageUnavailable {
+                    Button("Enter License Key…") { model.licenseSheet = "" }
+                }
+                if status == .storageUnavailable {
+                    Button("Try Again", action: license.retryStorage).buttonStyle(.borderedProminent)
+                } else if needsCheck {
                     Button(action: check) { Text("Check Again").frame(minWidth: 120) }.buttonStyle(.borderedProminent)
                 } else {
                     Button { model.openBuyPage() } label: { Text("Buy Xync").frame(minWidth: 120) }.buttonStyle(.borderedProminent)
@@ -136,7 +144,7 @@ struct LicenseSheet: View {
                     Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
                 } else {
                     if busy { ProgressView().controlSize(.small).padding(.trailing, 4) }
-                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(busy)
                     Button("Activate", action: activate).keyboardShortcut(.defaultAction)
                         .disabled(busy || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
@@ -144,6 +152,7 @@ struct LicenseSheet: View {
         }
         .padding(20)
         .frame(width: 440)
+        .interactiveDismissDisabled(busy)
     }
 
     private var activatedText: String {

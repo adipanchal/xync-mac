@@ -152,7 +152,7 @@ struct Scrubber: View {
                     .gesture(DragGesture(minimumDistance: 0)
                         .onChanged { v in if canSeek { dragging = min(1, max(0, v.location.x / max(1, geo.size.width))) } }
                         .onEnded { _ in
-                            if let f = dragging { model.player.seek(toMs: Int64(f * Double(duration))) }
+                            if let f = dragging, canSeek { model.player.seek(toMs: p.position(atFraction: f)) }
                             dragging = nil
                         })
                     .animation(.easeOut(duration: 0.15), value: h)
@@ -162,9 +162,9 @@ struct Scrubber: View {
                 .opacity(duration > 0 ? 1 : 0.4)
                 if showTimes {
                     HStack {
-                        Text(duration > 0 ? clock(Int64(fraction * Double(duration))) : (p.playing ? "Live" : clock(pos)))
+                        Text(duration > 0 ? clock(p.position(atFraction: fraction)) : (p.playing ? "Live" : clock(pos)))
                         Spacer()
-                        if duration > 0 { Text("-" + clock(duration - Int64(fraction * Double(duration)))) }
+                        if duration > 0 { Text("-" + clock(duration - p.position(atFraction: fraction))) }
                     }
                     .font(.system(size: 10, weight: .medium)).monospacedDigit().foregroundStyle(.secondary)
                 }

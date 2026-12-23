@@ -41,6 +41,8 @@ fi
 "$sparkle/generate_keys" --account "$SPARKLE_ACCOUNT" -p >/dev/null 2>&1 \
   || die "no Sparkle signing key (account \"$SPARKLE_ACCOUNT\") in the keychain; restore it with generate_keys --account $SPARKLE_ACCOUNT -f <backup>"
 
+# Also prepares the Python environment used to verify the update below.
+scripts/test.sh
 rm -rf "$out"; mkdir -p "$out"
 
 notarize() { # file
@@ -58,6 +60,7 @@ notarize() { # file
 # ------------------------------------------------------------------ build the app + DMG
 echo "== archiving (Release)"
 if ! xcodebuild -project Xync.xcodeproj -scheme Xync -configuration Release \
+    -destination 'generic/platform=macOS' \
     -derivedDataPath build/DerivedData -archivePath "$out/Xync.xcarchive" archive \
     CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="$identity" DEVELOPMENT_TEAM="$team" \
     ENABLE_HARDENED_RUNTIME=YES CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO OTHER_CODE_SIGN_FLAGS=--timestamp \
@@ -121,8 +124,8 @@ if [[ -f "release-notes/$version.html" ]]; then cp "release-notes/$version.html"
 "$sparkle/generate_appcast" --account "$SPARKLE_ACCOUNT" \
   --download-url-prefix "https://github.com/$REPO/releases/download/v$version/" \
   --link "https://github.com/$REPO/releases" \
-  -o "$out/appcast.xml" "$out/updates" 2>&1 | grep -v "hdiutil: WARNING" || true
-grep -q "sparkle:edSignature" "$out/appcast.xml" || die "appcast has no EdDSA signature"
+  -o "$out/appcast.xml" "$out/updates"
+tools/.venv/bin/python scripts/verify-appcast.py "$app/Contents/Info.plist" "$out/appcast.xml" "$dmg" "$REPO"
 
 cat <<EOF
 

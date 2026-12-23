@@ -118,8 +118,8 @@ public final class NotificationsFeature: XyncFeature {
 
     public func attach(to server: XyncServer) {
         self.server = server
-        presenter.onReply = { [weak self] id, text in server.queue.async { self?.userReplied(id, text) } }
-        presenter.onDismiss = { [weak self] id in server.queue.async { self?.userDismissed(id) } }
+        presenter.onReply = { [weak self] id, text in self?.server?.queue.async { self?.userReplied(id, text) } }
+        presenter.onDismiss = { [weak self] id in self?.server?.queue.async { self?.userDismissed(id) } }
         presenter.authorize { [weak self] ok in server.queue.async { self?.authorized = ok; self?.publish() } }
         publish()
     }
@@ -135,9 +135,10 @@ public final class NotificationsFeature: XyncFeature {
         case let r as NotifRemoved:
             Log.write("phone removed \(r.key.suffix(24)) -> removing on Mac")
             items[deviceId]?[r.key] = nil
+            withIcon.remove(id(deviceId, r.key))
             presenter.remove(ids: [id(deviceId, r.key)])
         case let a as NotifApps:
-            guard a.refId == appsRequest else { return .handled(nil) }
+            guard deviceId == server?.selectedDeviceId, a.refId == appsRequest else { return .handled(nil) }
             appsBuffer += a.apps
             if a.hasMore && !a.apps.isEmpty {
                 requestApps(offset: appsBuffer.count, from: deviceId)
@@ -152,15 +153,17 @@ public final class NotificationsFeature: XyncFeature {
     }
 
     public func peerSnapshot(_ snapshot: SyncSnapshot, from deviceId: String) {
-        appsLoaded = false // a new session: apps may have been installed or removed
-        if appsRequest != nil { // asked before the session dropped, so it won't be answered: start over
-            appsBuffer = []
-            requestApps(offset: 0, from: deviceId)
+        if deviceId == server?.selectedDeviceId {
+            appsLoaded = false // a new session: apps may have been installed or removed
+            if appsRequest != nil { // asked before the session dropped, so it won't be answered: start over
+                appsBuffer = []
+                requestApps(offset: 0, from: deviceId)
+            }
         }
         let keep = Set(snapshot.notifications.map(\.key))
         let gone = (items[deviceId] ?? [:]).keys.filter { !keep.contains($0) }
         presenter.remove(ids: gone.map { id(deviceId, $0) })
-        for k in gone { items[deviceId]?[k] = nil }
+        for k in gone { items[deviceId]?[k] = nil; withIcon.remove(id(deviceId, k)) }
         for n in snapshot.notifications { upsert(n, from: deviceId, live: false) }
         publish()
     }
@@ -212,6 +215,7 @@ public final class NotificationsFeature: XyncFeature {
         Log.write("UI: dismiss callback for \(nid.suffix(24)) (known=\(parse(nid).map { items[$0.0]?[$0.1] != nil } ?? false))")
         guard let (deviceId, key) = parse(nid), items[deviceId]?[key] != nil else { return }
         items[deviceId]?[key] = nil
+        withIcon.remove(nid)
         Log.write("UI: dismissed \(key.suffix(24))")
         server?.sendAction(NotifDismiss(key: key), to: deviceId)
         publish()
@@ -307,7 +311,7 @@ public final class NotificationsFeature: XyncFeature {
     public func dismiss(ids: [String]) {
         server?.queue.async { [self] in
             presenter.remove(ids: ids)
-            for nid in ids { withIcon.remove(nid); userDismissed(nid) }
+            for nid in ids { userDismissed(nid) }
         }
     }
 

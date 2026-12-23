@@ -45,7 +45,7 @@ public final class ClipboardSync: XyncFeature {
     public static let maxBytes = 256 * 1024
     public static let historyLimit = 10
 
-    private struct Clip { let text: String; let hash: String; let ts: Int64 }
+    private struct Clip { let text: String; let hash: String; let ts: Int64; let local: Bool }
 
     private let pasteboard: PasteboardIO
     private let defaults: UserDefaults
@@ -99,7 +99,7 @@ public final class ClipboardSync: XyncFeature {
         guard !concealed, let text, !text.isEmpty, text.utf8.count <= Self.maxBytes else { return }
         let h = Self.hash(text)
         guard h != last?.hash else { return } // includes the text we just wrote from a phone
-        let clip = Clip(text: text, hash: h, ts: nowMs())
+        let clip = Clip(text: text, hash: h, ts: nowMs(), local: true)
         last = clip
         server?.broadcast(ClipboardMsg(text: text, hash: h, origin: server?.identity.deviceId ?? "", ts: clip.ts))
         publish(text, fromPhone: nil)
@@ -109,7 +109,7 @@ public final class ClipboardSync: XyncFeature {
         guard let m = message as? ClipboardMsg else { return .notMine }
         guard enabled, server?.selectedDeviceId == deviceId, m.origin != server?.identity.deviceId, m.text.utf8.count <= Self.maxBytes,
               Self.hash(m.text) == m.hash, m.hash != last?.hash else { return .handled(nil) }
-        last = Clip(text: m.text, hash: m.hash, ts: m.ts)
+        last = Clip(text: m.text, hash: m.hash, ts: m.ts, local: false)
         pasteboard.write(m.text)
         lastChangeCount = pasteboard.changeCount // our own write is not a local copy
         publish(m.text, fromPhone: server?.phoneName(deviceId) ?? "phone")
@@ -123,7 +123,7 @@ public final class ClipboardSync: XyncFeature {
 
     /// §5.4 catch-up: send ours if it is newer (ties: the Mac wins).
     public func peerSnapshot(_ snapshot: SyncSnapshot, from deviceId: String) {
-        guard enabled, server?.selectedDeviceId == deviceId, let mine = last else { return }
+        guard enabled, server?.selectedDeviceId == deviceId, let mine = last, mine.local else { return }
         if let peer = snapshot.clipboard, peer.hash == mine.hash || peer.ts > mine.ts { return }
         server?.send(ClipboardMsg(text: mine.text, hash: mine.hash, origin: server?.identity.deviceId ?? "", ts: mine.ts), to: deviceId)
     }
@@ -138,6 +138,9 @@ public final class ClipboardSync: XyncFeature {
 
     /// Forget the list of recent items (from the UI; any thread). The pasteboards are left alone.
     public func clearHistory() {
-        server?.queue.async { [self] in server?.mutateState { $0.clipboardHistory = [] } }
+        server?.queue.async { [self] in
+            last = nil // no retained text or reconnect replay after clearing history
+            server?.mutateState { $0.clipboardHistory = [] }
+        }
     }
 }

@@ -1,6 +1,41 @@
 @testable import XyncCore
 import XCTest
 
+final class PhoneBookStateTests: XCTestCase {
+    /// Before Contacts access is allowed the phone answers an empty list: ask again later.
+    func testEmptyContactsAreAskedForAgain() {
+        var s = PhoneBookState()
+        XCTAssertTrue(s.contactsNeeded)
+        s.contactsLoaded = true
+        XCTAssertTrue(s.contactsNeeded)
+        s.contacts = [Contact(contactId: "1", name: "Sam Lee", numbers: [ContactNumber(number: "+15550100")], starred: false)]
+        XCTAssertFalse(s.contactsNeeded)
+        s.contactsError = "The phone didn't answer"
+        XCTAssertTrue(s.contactsNeeded)
+    }
+}
+
+final class SmsRoutingTests: XCTestCase {
+    func testRecipientIncludesCountryCodeAndExcludesGroups() {
+        var thread = SmsThread(threadId: "42", addresses: ["+1 (415) 555-0123"], snippet: "", date: 0, unreadCount: 0)
+        XCTAssertTrue(thread.matchesRecipient("+14155550123"))
+        XCTAssertFalse(thread.matchesRecipient("+444155550123"))
+        thread.addresses.append("+14155550124")
+        XCTAssertFalse(thread.matchesRecipient("+14155550123"))
+        XCTAssertNil(thread.directAddress)
+    }
+
+    func testRefreshDoesNotLoseRepeatedSendsOrUnconfirmedLocalResults() {
+        let stored = SmsFeature.bubble(SmsMessage(msgId: "stored", threadId: "42", address: "+1",
+            body: "OK", date: 1000, box: "sent", read: true))
+        let local = [ChatMessage.Status.sent, .sent, .sending, .failed("failed")].enumerated().map { i, status in
+            ChatMessage(id: "\(i)", body: "OK", date: stored.date, outgoing: true, status: status)
+        }
+        XCTAssertEqual(SmsFeature.mergePage([], into: local), local)
+        XCTAssertEqual(SmsFeature.mergePage([stored], into: local).map(\.id), ["stored", "1", "2", "3"])
+    }
+}
+
 /// Real XyncServer + SmsFeature + CallsFeature ⇄ Python reference phone (fixtures as data).
 final class SmsCallsInteropTests: XCTestCase {
     private var output = ""

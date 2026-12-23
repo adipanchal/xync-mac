@@ -77,7 +77,7 @@
     "file.chunk":     { "dir": "both", "ack": true, "queue": false, "dedupe": false, "payload": true, "fields": {
                           "fileId": "uuid", "offset": "int", "payloadSize": "int" } },
     "file.done":      { "dir": "both", "ack": true, "queue": true, "ttlMs": 120000, "fields": { "fileId": "uuid", "sha256": "hex256" } },
-    "file.cancel":    { "dir": "both", "ack": true, "queue": true, "ttlMs": 120000, "fields": { "fileId": "uuid", "reason?": "string" } },
+    "file.cancel":    { "dir": "both", "ack": true, "queue": true, "ttlMs": 120000, "fields": { "fileId": "uuid", "reason?": "string", "pullId?": "uuid" } },
 
     "sms.threads.get":  { "dir": "M>P", "fields": { "limit": "int", "before?": "int" } },
     "sms.threads":      { "dir": "P>M", "fields": { "refId": "uuid", "threads": "array<SmsThread>", "hasMore": "bool" } },

@@ -76,7 +76,7 @@ final class AppModel: ObservableObject {
     /// The phone's home-screen wallpaper and screen shape (§6.13), for the phone frame on Home.
     @Published private(set) var phoneWallpaper: NSImage?
     /// No phone yet: the window shows the setup wizard instead of the pages. Read from the saved pairings
-    /// at launch, so a paired Mac never flashes the wizard; the wizard itself ends it once a phone is in.
+    /// at launch, so a paired Mac never flashes the wizard.
     @Published var showSetup = PairingStore().phones.isEmpty   // stored as JSON data, so read it the way the store does
     @Published private(set) var phoneScreen: CGSize?
     let player = PlayerFeature()
@@ -146,7 +146,8 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if p?.artKey != self.nowPlaying?.artKey || (p?.artwork == nil) != (self.nowPlayingArt == nil) {
+                    if p?.deviceId != self.nowPlaying?.deviceId || p?.artKey != self.nowPlaying?.artKey ||
+                        (p?.artwork == nil) != (self.nowPlayingArt == nil) {
                         self.nowPlayingArt = p?.artwork.flatMap { NSImage(data: $0) }
                     }
                     self.nowPlaying = p
@@ -189,6 +190,16 @@ final class AppModel: ObservableObject {
         state = s
         // the last phone was removed (not the empty list before the saved phones load at launch)
         if hadPhones, s.phones.isEmpty, !showSetup { showSetup = true }
+        if showSetup, !hadPhones, !s.phones.isEmpty {
+            // Finish setup even if the user closed the window while scanning the code.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+                guard let self, self.showSetup, !self.state.phones.isEmpty else { return }
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    self.section = .home
+                    self.showSetup = false
+                }
+            }
+        }
         pairingPanel.show(prompt: s.pairing, confirm: { [server] in server.confirmPairing(connectionId: $0) },
                           reject: { [server] in server.rejectPairing(connectionId: $0) })
         showCallPanel(s.call, error: s.callError)
@@ -253,6 +264,7 @@ final class AppModel: ObservableObject {
     /// The window with the "Activate Xync" sheet, `key` typed in.
     func showLicenseSheet(key: String = "") {
         openMainWindow(.settings)
+        guard license.status != .sourceBuild, license.status != .storageUnavailable else { return }
         licenseSheet = key
     }
 

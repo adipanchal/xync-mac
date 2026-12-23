@@ -4,6 +4,20 @@ import XCTest
 
 /// Real XyncServer + FilesFeature + PhotosFeature ⇄ Python reference phone serving a folder as its photo library (§6.12).
 final class PhotosInteropTests: XCTestCase {
+    func testThumbnailBatchRejectsOverflowAndUnrequestedIds() {
+        let payload = Data([0, 1, 2]).dropFirst()
+        let first = MediaThumb(mediaId: "a", length: 1)
+        var reply = MediaThumbs(refId: newId(), size: "grid", thumbs: [first, MediaThumb(mediaId: "b", length: 1)], payloadSize: 2)
+        func split() -> [String: Data]? { PhotosFeature.splitThumbs(reply, payload, requested: ["a", "b"]) }
+        XCTAssertEqual(split(), ["a": Data([1]), "b": Data([2])])
+        reply.thumbs[1].length = Int.max
+        XCTAssertNil(split())
+        reply.thumbs[1] = MediaThumb(mediaId: "other", length: 1)
+        XCTAssertNil(split())
+        reply.thumbs[1] = first
+        XCTAssertNil(split())
+    }
+
     private var output = ""
     private let outLock = NSLock()
     private var out: String { outLock.withLock { output } }
@@ -150,6 +164,13 @@ final class PhotosInteropTests: XCTestCase {
         photos.pull(["nope"], into: dest) { none = $0 }
         waitUntil(5, "pull nothing") { none != nil }
         if case .success = none! { XCTFail("unknown ids should fail") }
+
+        // Deleted IDs in an earlier batch must not hide the last selected original.
+        var many: Result<[URL], Error>?
+        let ids = (0..<500).map { "gone-\($0)" } + [try XCTUnwrap(byName["a.jpg"])]
+        photos.pull(ids, into: dest) { many = $0 }
+        waitUntil(10, "second batch") { many != nil }
+        XCTAssertEqual(try many?.get().map(\.lastPathComponent), ["a.jpg"])
 
         // the phone says the library changed: the open page reloads
         try put("new.jpg", Data("n".utf8), ageMin: 0)

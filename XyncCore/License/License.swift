@@ -3,7 +3,7 @@ import IOKit
 
 /// Xync for Mac is paid: a 14-day trial from the first launch, then a Dodo Payments license key
 /// (PROTOCOL.md §4.13 for what the phone sees). Everything here runs on the Mac; the phone app is free.
-/// Only official builds (scripts/release.sh and scripts/make-dmg.sh compile with `XYNC_OFFICIAL`) have a
+/// Only official builds (scripts/release.sh compiles with `XYNC_OFFICIAL`) have a
 /// trial: Xync is open source, and a copy someone builds from source is free, with no trial and no key.
 public enum LicenseConfig {
     public static let trialDays = 14
@@ -70,6 +70,8 @@ public enum LicenseStatus: Equatable, Sendable {
     case checkNeeded(LicenseInfo)
     /// Trial over, no working license. `revoked` holds a key Dodo turned down.
     case expired(revoked: LicenseInfo?)
+    /// Cannot read the saved record or persist a new trial. Never report this as expiry.
+    case storageUnavailable
     /// Built from source, not an official release: free, nothing to check.
     case sourceBuild
 
@@ -77,7 +79,7 @@ public enum LicenseStatus: Equatable, Sendable {
     public var locked: Bool {
         switch self {
         case .trial, .licensed, .sourceBuild: return false
-        case .checkNeeded, .expired: return true
+        case .checkNeeded, .expired, .storageUnavailable: return true
         }
     }
 
@@ -85,7 +87,7 @@ public enum LicenseStatus: Equatable, Sendable {
         switch self {
         case .licensed(let l), .checkNeeded(let l): return l
         case .expired(let l): return l
-        case .trial, .sourceBuild: return nil
+        case .trial, .sourceBuild, .storageUnavailable: return nil
         }
     }
 
@@ -166,8 +168,8 @@ public final class KeychainLicenseStorage: LicenseStorage {
     public func load() -> LicenseRecord? {
         let (status, fields) = readItem()
         writable = false
-        let unavailable = LicenseRecord(trialStart: .distantPast)
-        guard status == errSecSuccess || status == errSecItemNotFound else { return unavailable }
+        // On a read failure writable stays false, so starting a trial cannot overwrite the item.
+        guard status == errSecSuccess || status == errSecItemNotFound else { return nil }
         func decode(_ bytes: Data?) -> LicenseRecord? {
             bytes.flatMap { try? Self.decoder.decode(LicenseRecord.self, from: $0) }
         }
@@ -175,10 +177,10 @@ public final class KeychainLicenseStorage: LicenseStorage {
         let legacy = fields[kSecAttrGeneric as String] as? Data ?? Data()
         let backup = decode(defaults.data(forKey: defaultsKey))
         var record = decode(data)
-        guard data.isEmpty || record != nil else { return unavailable }
+        guard data.isEmpty || record != nil else { return nil }
         if record == nil {
             record = decode(legacy)
-            guard legacy.isEmpty || record != nil else { return unavailable }
+            guard legacy.isEmpty || record != nil else { return nil }
             if record == nil, let created = fields[kSecAttrCreationDate as String] as? Date {
                 record = LicenseRecord(trialStart: created)
             }
@@ -211,7 +213,9 @@ public final class KeychainLicenseStorage: LicenseStorage {
         let (status, fields) = readItem()
         guard status == errSecSuccess, fields[kSecValueData as String] as? Data == data else { return false }
         if let legacy = fields[kSecAttrGeneric as String] as? Data, !legacy.isEmpty {
-            guard writeItem([kSecAttrGeneric as String: Data()]) == errSecSuccess else { return false }
+            // The protected record is already committed. Retry cleanup on the next load.
+            // Reporting a failed activation here would revoke the key we just saved.
+            if writeItem([kSecAttrGeneric as String: Data()]) != errSecSuccess { return true }
         }
         defaults.removeObject(forKey: defaultsKey)
         return true
@@ -232,6 +236,7 @@ public func macHardwareId() -> String {
 // MARK: - Dodo Payments
 
 public enum LicenseError: LocalizedError, Equatable {
+    case busy
     case empty
     case notFound
     case inactive
@@ -244,6 +249,7 @@ public enum LicenseError: LocalizedError, Equatable {
 
     public var errorDescription: String? {
         switch self {
+        case .busy: return "Another license request is in progress. Try again in a moment."
         case .empty: return "Enter your license key."
         case .notFound: return "That license key doesn't exist. Check it against the email from your purchase."
         case .inactive: return "That license key isn't active. It may have been refunded or disabled."

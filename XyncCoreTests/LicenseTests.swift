@@ -130,6 +130,60 @@ final class LicenseManagerTests: XCTestCase {
         XCTAssertEqual(m.status, .sourceBuild)
         XCTAssertFalse(m.status.locked)
         XCTAssertTrue(StubDodo.calls.isEmpty)
+        XCTAssertNil(storage.record, "Source builds must not start an official trial")
+    }
+
+    func testInaccessibleKeychainCanRecoverWithoutStartingAnotherTrial() async throws {
+        let suite = "xync-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let original = LicenseRecord(trialStart: clock - 6 * 86400)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        var fields = [kSecValueData as String: try encoder.encode(original)]
+        var allowed = false
+        let keychain = KeychainLicenseStorage(defaults: defaults, read: {
+            allowed ? (errSecSuccess, fields) : (errSecAuthFailed, [:])
+        }, write: { updates in
+            XCTAssertTrue(allowed)
+            for (key, value) in updates { fields[key] = value as? Data }
+            return errSecSuccess
+        })
+        let m = LicenseManager(storage: keychain, now: { [unowned self] in clock }, official: true)
+        m.refresh()
+        XCTAssertEqual(m.status, .storageUnavailable)
+        XCTAssertTrue(m.status.locked)
+        allowed = true
+        m.retryStorage()
+        XCTAssertEqual(m.status, .trial(endsAt: clock + 8 * 86400, daysLeft: 8))
+    }
+
+    func testTrialRequiresVerifiedStorageAndCanRetry() {
+        let suite = "xync-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var fields = [String: Any]()
+        var drop = true
+        let store = KeychainLicenseStorage(defaults: defaults, read: {
+            (fields.isEmpty ? errSecItemNotFound : errSecSuccess, fields)
+        }, write: { updates in
+            if !drop { fields = updates }
+            return errSecSuccess
+        })
+        let m = LicenseManager(storage: store, now: { [unowned self] in clock }, official: true)
+        XCTAssertEqual(m.status, .storageUnavailable)
+        drop = false
+        m.retryStorage()
+        XCTAssertEqual(m.status, .trial(endsAt: clock + 14 * 86400, daysLeft: 14))
+    }
+
+    func testActivatingAnAlreadyActiveKeyDoesNotConsumeAnotherSlot() async throws {
+        let m = manager()
+        let response = activation()
+        StubDodo.handler = { _ in (201, response) }
+        try await m.activate("SAME")
+        try await m.activate(" SAME ")
+        XCTAssertEqual(StubDodo.calls.count, 1)
     }
 
     func testActivateThenTrialEndsAndItStaysLicensed() async throws {

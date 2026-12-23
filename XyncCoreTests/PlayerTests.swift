@@ -98,4 +98,14 @@ final class PlayerInteropTests: XCTestCase {
         XCTAssertEqual(NowPlaying(deviceId: "d", playing: true, positionMs: 1000, durationMs: 3000, speed: 2, actions: [], since: Date(timeIntervalSince1970: 0))
             .position(at: Date(timeIntervalSince1970: 5)), 3000, "stops at the end")
     }
+
+    func testExtremeMediaTimesAreClamped() {
+        let start = Date()
+        let track = NowPlaying(deviceId: "d", playing: true, positionMs: Int64.max, durationMs: Int64.max,
+                               speed: .greatestFiniteMagnitude, actions: [], since: start)
+        XCTAssertEqual(track.position(at: start.addingTimeInterval(1)), Int64.max)
+        XCTAssertEqual(track.position(at: start.addingTimeInterval(-1)), 0)
+        XCTAssertEqual(track.position(atFraction: 1), Int64.max)
+        XCTAssertEqual(track.position(atFraction: -.infinity), 0)
+    }
 }

@@ -15,7 +15,10 @@ struct MenuView: View {
         VStack(alignment: .leading, spacing: 0) {
             MenuHeader().padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 10)
 
-            if model.license.status.locked {
+            if model.license.status == .storageUnavailable {
+                Button("Retry Keychain Access", action: model.license.retryStorage)
+                    .padding(.horizontal, 14).padding(.bottom, 12)
+            } else if model.license.status.locked {
                 HStack(spacing: 8) {
                     Button { model.showLicenseSheet() } label: { Text("Enter Key…").frame(maxWidth: .infinity) }
                     Button { model.openBuyPage() } label: { Text("Buy Xync").frame(maxWidth: .infinity) }

@@ -12,6 +12,9 @@ public struct PhoneBookState: Equatable {
     public var contactsLoaded = false
     public var loadingContacts = false
     public var contactsError: String?
+    /// Ask the phone (again): never loaded, failed, or empty. The phone answers an empty list
+    /// while Contacts access is off, so an empty list is tried again once access is allowed.
+    public var contactsNeeded: Bool { contacts.isEmpty || contactsError != nil }
 
     public init() {}
 }

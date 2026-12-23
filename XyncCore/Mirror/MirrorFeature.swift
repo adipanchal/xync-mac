@@ -12,6 +12,10 @@ public struct MirrorInfo: Equatable {
     public var rttMs: Int?
 
     public init(status: Status = .idle) { self.status = status }
+
+    static func validSize(width: Int, height: Int) -> Bool {
+        (16...1080).contains(min(width, height)) && max(width, height) <= 1920
+    }
 }
 
 /// Screen mirroring on the Mac (PROTOCOL.md §6.9): start/stop, H.264 decode, input to the phone.
@@ -35,20 +39,17 @@ public final class MirrorFeature: XyncFeature {
 
     public init() {}
 
+    // Stop unattended captures even when another phone is selected.
+    public var handlesAllPhones: Bool { true }
+
     public func selectionChanged() {
-        if let phone = deviceId {
-            sendStop("closed", to: phone)
-            disconnected(phone)
-        }
+        if let phone = deviceId { sendStop("closed", to: phone) }
+        finish(.idle)
     }
 
     public func disconnected(_ phone: String) {
         guard deviceId == phone else { return }
-        deviceEnded()
-        info = server?.selectedDeviceId == phone ? MirrorInfo(status: .ended("Connection lost")) : MirrorInfo()
-        stopFpsTimer()
-        decoder.invalidate()
-        publish()
+        finish(.ended("Connection lost"))
     }
 
     private var requestID: String?
@@ -73,7 +74,6 @@ public final class MirrorFeature: XyncFeature {
             }
             deviceId = phone
             retriedBusy = false
-            decoder.invalidate()
             info = MirrorInfo(status: .requesting)
             publish()
             begin(server, phone)
@@ -84,12 +84,7 @@ public final class MirrorFeature: XyncFeature {
     public func stop() {
         server?.forSelection { [self] in
             if let d = deviceId, info.status == .streaming || info.status == .requesting { sendStop("closed", to: d) }
-            deviceId = nil
-            requestID = nil
-            info.status = .idle
-            stopFpsTimer()
-            decoder.invalidate()
-            publish()
+            finish(.idle)
         }
     }
 
@@ -117,18 +112,20 @@ public final class MirrorFeature: XyncFeature {
         }
         switch message {
         case let c as MirrorConfig:
+            guard MirrorInfo.validSize(width: c.width, height: c.height) else {
+                sendStop("closed", to: deviceId)
+                finish(.ended("Invalid screen size from the phone"))
+                return .handled(nil)
+            }
             info.width = c.width; info.height = c.height; info.canControl = c.canControl ?? false
             Log.write("mirror: \(c.width)x\(c.height)" + (info.canControl ? "" : " (no control)"))
             publish()
         case let f as MirrorFrame:
+            guard info.status == .streaming, info.width > 0 else { return .handled(nil) }
             decoder.decode(annexB: payload, ptsUs: f.ptsUs)
         case let s as MirrorStop:
             lastStop = Date()
-            deviceEnded()
-
-            info.status = .ended(s.reason == "user_stopped" ? "Stopped on the phone" : s.reason == "disconnected" ? "Connection lost" : "Mirroring stopped")
-            stopFpsTimer()
-            publish()
+            finish(.ended(s.reason == "user_stopped" ? "Stopped on the phone" : s.reason == "disconnected" ? "Connection lost" : "Mirroring stopped"))
         default:
             return .notMine
         }
@@ -137,12 +134,12 @@ public final class MirrorFeature: XyncFeature {
 
     /// New session: a capture left over from before (this app restarted, connection lost) has nobody watching.
     public func peerSnapshot(_ snapshot: SyncSnapshot, from deviceId: String) {
-        if info.status != .streaming, info.status != .requesting { sendStop("closed", to: deviceId) }
+        if self.deviceId != deviceId { sendStop("closed", to: deviceId) }
     }
 
     public func actionCompleted(_ message: any XyncMessage, ok: Bool, error: String?, deviceId: String) {
         guard message is MirrorStart, message.id == requestID, deviceId == self.deviceId, info.status == .requesting else { return }
-        if ok { info.status = .streaming }
+        if ok { info.status = .streaming; publish() }
         else if error == "busy", !retriedBusy, let server {
             // the phone still captures for a session we lost (e.g. this app restarted): end it, then start afresh (§6.9)
             retriedBusy = true
@@ -153,19 +150,21 @@ public final class MirrorFeature: XyncFeature {
             }
             return
         } else {
-            info.status = .ended(error == "rejected" ? "Declined on the phone" : error == "busy" ? "The phone is already mirroring"
-                : error == "expired" ? "No answer from the phone (allow mirroring there within a minute)" : "The phone couldn't start mirroring")
-            stopFpsTimer()
+            if error == "expired" { sendStop("closed", to: deviceId) }
+            finish(.ended(error == "rejected" ? "Declined on the phone" : error == "busy" ? "The phone is already mirroring"
+                : error == "expired" ? "No answer from the phone (allow mirroring there within a minute)" : "The phone couldn't start mirroring"))
         }
-        publish()
     }
 
     // MARK: helpers
 
-    private func deviceEnded() {
+    private func finish(_ status: MirrorInfo.Status) {
         deviceId = nil
         requestID = nil
+        stopFpsTimer()
         decoder.invalidate()
+        info = MirrorInfo(status: status)
+        publish()
     }
 
     private func sendStop(_ reason: String, to phone: String) {
@@ -188,9 +187,7 @@ public final class MirrorFeature: XyncFeature {
         t.setEventHandler { [weak self] in
             guard let self else { return }
             if self.info.status == .streaming, let d = self.deviceId, self.server?.connectedPhones.contains(d) != true {
-                self.info.status = .ended("Connection lost")
-                self.stopFpsTimer()
-                self.publish()
+                self.disconnected(d)
                 return
             }
             let n = self.decoder.decodedFrames

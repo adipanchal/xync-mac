@@ -49,6 +49,138 @@ final class FilesInteropTests: XCTestCase {
         XCTAssertEqual(leftovers, [], "nothing written anywhere")
     }
 
+    func testCancellationBeforeOfferCountsOnlyOnTheSelectedPhone() {
+        let suite = "xync-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: tmp) }
+        let pairing = PairingStore(defaults: defaults)
+        pairing.save(Hello(deviceId: "phone", name: "phone", platform: "android",
+                           protocolVersion: protocolVersion, identityPub: "key", ephemeralPub: ""))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: pairing)
+        let files = FilesFeature(directory: tmp)
+        server.register(files)
+        server.queue.sync {
+            var cancelled: [String] = []
+            files.addPullHandler(.init(destination: { _, _ in nil }, finished: { id, saved in
+                XCTAssertNil(saved)
+                cancelled.append(id)
+            }))
+            let batch = newId()
+            let cancel = FileCancel(fileId: newId(), reason: "user_cancelled", pullId: batch)
+            _ = files.handle(cancel, payload: Data(), from: "other")
+            XCTAssertTrue(cancelled.isEmpty)
+            _ = files.handle(cancel, payload: Data(), from: "phone")
+            XCTAssertEqual(cancelled, [batch])
+        }
+    }
+
+    func testBoundedOffersAndRejectedTransfers() throws {
+        let suite = "xync-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let pairing = PairingStore(defaults: defaults)
+        pairing.save(Hello(deviceId: "phone", name: "phone", platform: "android",
+                           protocolVersion: protocolVersion, identityPub: "key", ephemeralPub: ""))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: pairing)
+        let files = FilesFeature(directory: tmp)
+        server.register(files)
+        let urls = (0..<5).map { tmp.appendingPathComponent("\($0).txt") }
+        for url in urls { try Data("hi".utf8).write(to: url) }
+        files.send(urls)
+        try server.queue.sync {
+            let queue = server.queue(for: "phone")
+            func offers() -> [FileOffer] { queue.forResend().compactMap { $0.message as? FileOffer } }
+            XCTAssertEqual(offers().map(\.name), ["0.txt", "1.txt"])
+            let first = try XCTUnwrap(offers().first)
+            _ = queue.ack(first.id)
+            files.actionCompleted(first, ok: false, error: "permission_denied", deviceId: "phone")
+            XCTAssertEqual(offers().map(\.name), ["1.txt", "2.txt"])
+            let second = try XCTUnwrap(offers().first)
+            _ = files.handle(FileAccept(fileId: second.fileId, offset: 0), payload: Data(), from: "phone")
+            files.peerSnapshot(server.snapshot(for: "phone"), from: "phone")
+            XCTAssertEqual(offers().count, 2, "an updated snapshot isn't a reconnect")
+            files.disconnected("phone")
+            files.peerSnapshot(server.snapshot(for: "phone"), from: "phone")
+            XCTAssertEqual(offers().last?.fileId, second.fileId)
+            XCTAssertEqual(offers().count, 3)
+        }
+    }
+
+    func testReconnectRetriesAcknowledgedOfferWhenAcceptanceWasLost() throws {
+        let suite = "xync-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let pairing = PairingStore(defaults: defaults)
+        pairing.save(Hello(deviceId: "phone", name: "phone", platform: "android",
+                           protocolVersion: protocolVersion, identityPub: "key", ephemeralPub: ""))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: pairing)
+        let files = FilesFeature(directory: tmp)
+        server.register(files)
+        let urls = (0..<3).map { tmp.appendingPathComponent("\($0).txt") }
+        for url in urls { try Data("hi".utf8).write(to: url) }
+        files.send(urls)
+        try server.queue.sync {
+            let queue = server.queue(for: "phone")
+            func offers() -> [FileOffer] { queue.forResend().compactMap { $0.message as? FileOffer } }
+            let first = try XCTUnwrap(offers().first)
+            _ = queue.ack(first.id)
+            files.actionCompleted(first, ok: true, error: nil, deviceId: "phone")
+            let snapshot = server.snapshot(for: "phone")
+            files.peerSnapshot(snapshot, from: "phone")
+            XCTAssertEqual(offers().map(\.name), ["1.txt"])
+            files.disconnected("phone")
+            files.peerSnapshot(snapshot, from: "phone")
+            let retry = try XCTUnwrap(offers().last)
+            XCTAssertEqual(retry.fileId, first.fileId)
+            XCTAssertNotEqual(retry.id, first.id)
+            files.disconnected("phone")
+            files.peerSnapshot(snapshot, from: "phone")
+            XCTAssertEqual(offers().map(\.name), ["1.txt", "0.txt"], "unacked retries stay in the action queue")
+            _ = queue.ack(retry.id)
+            files.actionCompleted(retry, ok: false, error: "rejected", deviceId: "phone")
+            XCTAssertEqual(offers().map(\.name), ["1.txt", "2.txt"])
+        }
+    }
+
+    func testCleanupPreservesUnrelatedFilesAndRefusesLinkedStagingFolder() throws {
+        let fm = FileManager.default
+        let suite = "xync-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let tmp = fm.temporaryDirectory.appendingPathComponent(suite)
+        let downloads = tmp.appendingPathComponent("downloads")
+        let incoming = downloads.appendingPathComponent(".incoming")
+        defer { defaults.removePersistentDomain(forName: suite); try? fm.removeItem(at: tmp) }
+        try fm.createDirectory(at: incoming, withIntermediateDirectories: true)
+        let unrelated = incoming.appendingPathComponent("other.json")
+        let partial = incoming.appendingPathComponent("\(newId()).xyncpart")
+        for url in [unrelated, partial] {
+            try Data("hello".utf8).write(to: url)
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: url.path)
+        }
+        let files = FilesFeature(directory: downloads)
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        server.register(files)
+        server.queue.sync {}
+        XCTAssertTrue(fm.fileExists(atPath: unrelated.path))
+        XCTAssertFalse(fm.fileExists(atPath: partial.path))
+        let other = tmp.appendingPathComponent("other")
+        try fm.moveItem(at: incoming, to: other)
+        try fm.createSymbolicLink(at: incoming, withDestinationURL: other)
+        server.queue.sync {
+            let offer = FileOffer(fileId: newId(), name: "received", size: 0, mime: "text/plain")
+            guard case .handled(let ack?) = files.handle(offer, payload: Data(), from: "phone") else {
+                return XCTFail("no ack")
+            }
+            XCTAssertFalse(ack.ok)
+        }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: other.path), ["other.json"])
+    }
+
     func testBothDirectionsWithResume() throws {
         let python = ProtocolTests.root.appendingPathComponent("tools/.venv/bin/python")
         try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: python.path), "needs tools/.venv")

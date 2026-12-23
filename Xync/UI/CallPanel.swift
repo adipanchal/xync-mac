@@ -34,7 +34,7 @@ final class CallPanelController {
             self?.show(call: call, error: error, calls: calls, extras: extras, photos: photos, contactId: contactId)
         }
         let size = CallCard.size(for: call.state)
-        let screen = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        guard let screen = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame else { return }
         if let panel, let host = panel.contentView as? FirstClickHostingView<CallCard> {
             host.rootView = view
             if panel.frame.size != size {   // ringing → on a call: grow downwards, keep the top edge
@@ -76,6 +76,8 @@ final class CallPanelController {
     private func dismiss() {
         guard let p = panel else { return }
         panel = nil
+        // A second phone can already have its own active call during the slide-out.
+        p.ignoresMouseEvents = true
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.25
             p.animator().setFrame(p.frame.offsetBy(dx: p.frame.width + 24, dy: 0), display: true)
@@ -132,9 +134,9 @@ struct CallCard: View {
             Spacer(minLength: 4)
             RoundButton(symbol: "bell.slash.fill", help: ringerOn ? "Silence ringing" : "Silenced", action: silence)
                 .disabled(!ringerOn).opacity(ringerOn ? 1 : 0.4)
-            RoundButton(symbol: "phone.down.fill", tint: .callRed, help: "Decline (Esc)") { calls.decline() }
+            RoundButton(symbol: "phone.down.fill", tint: .callRed, help: "Decline (Esc)") { calls.decline(since: call.since) }
                 .keyboardShortcut(.cancelAction)
-            RoundButton(symbol: "phone.fill", tint: .callGreen, help: "Accept (Return)") { calls.answer() }
+            RoundButton(symbol: "phone.fill", tint: .callGreen, help: "Accept (Return)") { calls.answer(since: call.since) }
                 .keyboardShortcut(.defaultAction)
         }
         .padding(.horizontal, 15)
@@ -169,7 +171,7 @@ struct CallCard: View {
                     .disabled(call.number == nil)
                 Spacer()
                 RoundButton(symbol: "mic.slash.fill", selected: call.muted, help: call.muted ? "Unmute" : "Mute") {
-                    calls.setMuted(!call.muted)
+                    calls.setMuted(!call.muted, since: call.since)
                 }
                 Spacer()
                 RoundButton(symbol: "iphone.gen3", help: "Show the phone's screen: keypad and speaker are there", action: extras.phoneScreen)
@@ -184,7 +186,7 @@ struct CallCard: View {
                 .focusEffectDisabled()
                 .help("More")
                 Spacer()
-                RoundButton(symbol: "phone.down.fill", tint: .callRed, help: "End call") { calls.end() }
+                RoundButton(symbol: "phone.down.fill", tint: .callRed, help: "End call") { calls.end(since: call.since) }
                     .keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 14)

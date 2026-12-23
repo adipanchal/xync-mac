@@ -31,6 +31,8 @@ public protocol FileNotifier: AnyObject {
 public final class FilesFeature: XyncFeature {
     public static let chunk = 256 * 1024
     static let window = 32 // PROTOCOL.md §6.5
+    // One full window retains 8 MiB per file. Don't open an entire folder at once.
+    private static let maxSending = 2
     static let partialTTL: TimeInterval = 24 * 3600
 
     private final class Out {
@@ -40,7 +42,10 @@ public final class FilesFeature: XyncFeature {
         /// Phone folder to save into (§6.11); nil = the phone's Downloads/Xync.
         var destDir: String?
         var state = TransferInfo.State.waiting
-        var accepted = false, doneSent = false
+        var accepted = false, resume = false
+        var offerAcknowledged = false
+        var offerId: String?, doneId: String?
+        let verification = Progress(totalUnitCount: 1)
         var next: Int64 = 0, confirmed: Int64 = 0
         var inflight: [String: Int64] = [:]
         var error: String?
@@ -60,8 +65,11 @@ public final class FilesFeature: XyncFeature {
         var state = TransferInfo.State.active
         var error: String?
         var finalURL: URL?
+        var acceptId: String?
+        let verification = Progress(totalUnitCount: 1)
         /// Pulled from the phone's file browser (§6.11): where it goes instead of ~/Downloads/Xync.
         var pullId: String?
+        var relPath: String?
         var dest: URL?
         init(fileId: String, deviceId: String, name: String, size: Int64, part: URL, written: Int64) {
             self.fileId = fileId; self.deviceId = deviceId; self.name = name; self.size = size; self.part = part; self.written = written
@@ -130,6 +138,7 @@ public final class FilesFeature: XyncFeature {
         for i in ins.values where i.pullId != nil && !info(i).finished {
             discard(i)
             i.state = .cancelled
+            server?.sendAction(FileCancel(fileId: i.fileId, reason: "user_cancelled"), to: i.deviceId)
         }
         publish(force: true)
     }
@@ -137,6 +146,7 @@ public final class FilesFeature: XyncFeature {
     public func forgot(_ deviceId: String) {
         for o in Array(outs.values) where o.deviceId == deviceId {
             o.state = .cancelled
+            o.verification.cancel()
             try? o.handle?.close()
             outs[o.fileId] = nil
         }
@@ -156,9 +166,9 @@ public final class FilesFeature: XyncFeature {
                 Log.write("send: no paired phone"); return
             }
             for (url, dir) in Self.expand(urls, destDir: destDir) {
-                var isDir: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue,
-                      let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? Int64 else {
+                guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                      attributes[.type] as? FileAttributeType == .typeRegular,
+                      let size = attributes[.size] as? Int64 else {
                     Log.write("send: skipping \(url.lastPathComponent) (not a regular file)"); continue
                 }
                 let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
@@ -167,8 +177,8 @@ public final class FilesFeature: XyncFeature {
                 outs[o.fileId] = o
                 order.append(o.fileId)
                 Log.write("sending \(o.name) (\(size) bytes) to \(server.phoneName(phone) ?? "phone")")
-                server.sendAction(offerMessage(o), to: phone)
             }
+            startPending(to: phone)
             publish(force: true)
         }
     }
@@ -196,8 +206,22 @@ public final class FilesFeature: XyncFeature {
         parts.flatMap { $0.split(separator: "/").map(String.init) }.joined(separator: "/")
     }
 
-    private func offerMessage(_ o: Out) -> FileOffer {
-        FileOffer(fileId: o.fileId, name: o.name, size: o.size, mime: o.mime, destDir: o.destDir)
+    private func startPending(to deviceId: String) {
+        let busy = outs.values.filter { $0.deviceId == deviceId && $0.offerId != nil && !info($0).finished }.count
+        var available = Self.maxSending - busy
+        for id in order {
+            guard available > 0 else { break }
+            guard let o = outs[id], o.deviceId == deviceId, o.offerId == nil, o.state == .waiting else { continue }
+            offer(o)
+            available -= 1
+        }
+    }
+
+    private func offer(_ o: Out) {
+        let message = FileOffer(fileId: o.fileId, name: o.name, size: o.size, mime: o.mime, destDir: o.destDir)
+        o.offerId = message.id
+        o.offerAcknowledged = false
+        server?.sendAction(message, to: o.deviceId)
     }
 
     public func cancel(_ fileId: String) {
@@ -226,17 +250,18 @@ public final class FilesFeature: XyncFeature {
             o.inflight[m.id] = offset + Int64(len)
             server.sendAction(m, payload: data, to: o.deviceId)
         }
-        if o.state == .active, o.accepted, o.next >= o.size, o.inflight.isEmpty, !o.doneSent {
-            o.doneSent = true
+        if o.state == .active, o.accepted, o.next >= o.size, o.inflight.isEmpty {
             o.state = .verifying
             publish(force: true)
             let url = o.url
             hashQueue.async { [weak self] in
-                let h = Self.sha256(of: url)
+                let h = Self.sha256(of: url, verification: o.verification)
                 self?.server?.queue.async {
                     guard let self, o.state == .verifying else { return }
                     guard let h else { self.finish(o, .failed, "can't read the file"); return }
-                    self.server?.sendAction(FileDone(fileId: o.fileId, sha256: h), to: o.deviceId)
+                    let done = FileDone(fileId: o.fileId, sha256: h)
+                    o.doneId = done.id
+                    self.server?.sendAction(done, to: o.deviceId)
                 }
             }
         }
@@ -255,36 +280,62 @@ public final class FilesFeature: XyncFeature {
     public func actionCompleted(_ message: any XyncMessage, ok: Bool, error: String?, deviceId: String) {
         switch message {
         case let c as FileChunk:
-            guard let o = outs[c.fileId] else { return }
+            guard let o = outs[c.fileId], o.deviceId == deviceId,
+                  let end = o.inflight.removeValue(forKey: c.id) else { return }
             if ok {
-                if let end = o.inflight.removeValue(forKey: c.id), end > o.confirmed { o.confirmed = end }
+                o.confirmed = max(end, o.confirmed)
                 publish()
                 pump(o)
             } else if error == "bad_offset" {
                 o.inflight.removeAll(); o.accepted = false
-                server?.sendAction(offerMessage(o), to: o.deviceId)
-            } else {
-                o.inflight.removeAll() // disconnected: re-offer after reconnect
+                offer(o)
+            } else if error != "disconnected" {
+                finish(o, .failed, error ?? "couldn't save on phone")
             }
+        case let a as FileAccept:
+            guard !ok, error != "disconnected", let i = ins[a.fileId], i.deviceId == deviceId,
+                  i.state == .active, i.acceptId == a.id else { return }
+            failReceive(i, reason: "sender unavailable")
         case let d as FileDone:
-            guard let o = outs[d.fileId] else { return }
+            guard let o = outs[d.fileId], o.deviceId == deviceId, o.state == .verifying, o.doneId == d.id else { return }
             if ok { o.confirmed = o.size; finish(o, .done, nil) }
             else if error != "disconnected" {
                 finish(o, .failed, error == "sha256_mismatch" ? "file damaged in transit" : error == "expired" ? "phone not reachable" : error)
             }
         case let f as FileOffer:
-            if !ok, error == "expired", let o = outs[f.fileId], !o.accepted { finish(o, .failed, "phone not reachable") }
+            guard error != "disconnected", let o = outs[f.fileId], o.deviceId == deviceId,
+                  o.offerId == f.id, !o.accepted else { return }
+            if ok { o.offerAcknowledged = true; return }
+            let reason: String
+            switch error {
+            case "expired": reason = "phone not reachable"
+            case "permission_denied": reason = "phone didn't allow saving there"
+            case "not_found": reason = "folder not found"
+            case "busy": reason = "phone is busy"
+            default: reason = "phone declined"
+            }
+            finish(o, .failed, reason)
         default:
             break
         }
     }
 
-    /// New session with a phone: re-offer its accepted, unfinished transfers (§6.5 resume).
+    public func disconnected(_ deviceId: String) {
+        // An ACK removes the offer from the retry queue. A phone that restarted before
+        // sending file.accept needs a fresh offer. Unacked offers still have a queued retry.
+        for o in outs.values where o.deviceId == deviceId && (o.accepted || o.offerAcknowledged)
+            && (o.state == .active || o.state == .waiting) {
+            o.inflight.removeAll()
+            o.accepted = false
+            o.resume = true
+        }
+    }
+
+    /// A new session resumes interrupted transfers. Mid-session snapshots leave live windows intact.
     public func peerSnapshot(_ snapshot: SyncSnapshot, from deviceId: String) {
-        for o in outs.values where o.deviceId == deviceId && o.accepted && o.state == .active && !o.doneSent {
-            o.inflight.removeAll(); o.accepted = false
-            Log.write("re-offering \(o.name) to resume")
-            server?.sendAction(offerMessage(o), to: deviceId)
+        for o in outs.values where o.deviceId == deviceId && o.resume && !info(o).finished {
+            o.resume = false
+            offer(o)
         }
     }
 
@@ -296,10 +347,21 @@ public final class FilesFeature: XyncFeature {
         case let m as FileReject:
             if let o = outs[m.fileId], o.deviceId == deviceId { finish(o, .failed, "phone declined") }
             return .handled(Ack(refId: m.id, ok: true))
-        case let m as FileOffer: return .handled(offer(m, from: deviceId))
+        case let m as FileOffer:
+            let ack = offer(m, from: deviceId)
+            if !ack.ok, deviceId == server?.selectedDeviceId, let pid = m.pullId, ins[m.fileId] == nil {
+                // Keep Finder file promises and photo pulls from waiting forever for a refused file.
+                onPullFileFinished(pid, nil)
+            }
+            return .handled(ack)
         case let m as FileChunk: return .handled(chunk(m, payload, from: deviceId))
         case let m as FileDone: return done(m, from: deviceId)
         case let m as FileCancel:
+            // A queued pull can be cancelled on the phone before its first file.offer.
+            if let pid = m.pullId, deviceId == server?.selectedDeviceId,
+               ins[m.fileId] == nil, outs[m.fileId] == nil, isProtocolId(m.fileId) {
+                onPullFileFinished(pid, nil)
+            }
             if let o = outs[m.fileId], o.deviceId == deviceId, !info(o).finished { finish(o, .cancelled, "cancelled on the phone") }
             if let i = ins[m.fileId], i.deviceId == deviceId, !info(i).finished {
                 discard(i); i.state = .cancelled; i.error = "cancelled on the phone"; publish(force: true)
@@ -312,9 +374,11 @@ public final class FilesFeature: XyncFeature {
 
     private func accept(_ m: FileAccept, from deviceId: String) -> Ack {
         guard let o = outs[m.fileId], o.deviceId == deviceId else { return Ack(refId: m.id, ok: false, error: "not_found") }
-        if info(o).finished { return Ack(refId: m.id, ok: true) }
+        if o.state == .cancelled || o.state == .failed { return Ack(refId: m.id, ok: false, error: "not_found") }
+        if o.state == .done || o.accepted { return Ack(refId: m.id, ok: true) }
+        guard o.offerId != nil else { return Ack(refId: m.id, ok: false, error: "not_found") }
         guard m.offset >= 0, m.offset <= o.size else { return Ack(refId: m.id, ok: false, error: "bad_offset") }
-        o.accepted = true; o.state = .active; o.next = m.offset; o.confirmed = m.offset; o.inflight.removeAll(); o.doneSent = false
+        o.accepted = true; o.state = .active; o.next = m.offset; o.confirmed = m.offset; o.inflight.removeAll(); o.resume = false
         if m.offset > 0 { Log.write("\(o.name): phone resumes at \(m.offset)") }
         publish(force: true)
         server?.queue.async { [weak self] in self?.pump(o) } // after this ack goes out
@@ -346,12 +410,14 @@ public final class FilesFeature: XyncFeature {
                   let url = pullDestination(pid, m.relPath ?? m.name) else { return rejected }
             destination = url
         }
-        guard (try? part.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else { return rejected }
+        guard safeIncomingDirectory else { return rejected }
+        if let attributes = try? FileManager.default.attributesOfItem(atPath: part.path),
+           attributes[.type] as? FileAttributeType != .typeRegular { return rejected }
         var have = Int64((try? FileManager.default.attributesOfItem(atPath: part.path))?[.size] as? UInt64 ?? 0)
         if have > m.size { try? FileManager.default.removeItem(at: part); have = 0 }
         if !FileManager.default.fileExists(atPath: part.path) {
             guard FileManager.default.createFile(atPath: part.path, contents: nil) else { return Ack(refId: m.id, ok: false, error: "failed") }
-            try? JSONSerialization.data(withJSONObject: ["name": m.name, "size": m.size, "created": Date().timeIntervalSince1970]).write(to: meta)
+            try? JSONSerialization.data(withJSONObject: ["name": m.name, "size": m.size, "created": Date().timeIntervalSince1970]).write(to: meta, options: .atomic)
         }
         let i = ins[m.fileId] ?? In(fileId: m.fileId, deviceId: deviceId, name: Self.sanitize(m.name), size: m.size, part: part, written: have)
         try? i.handle?.close()
@@ -361,12 +427,22 @@ public final class FilesFeature: XyncFeature {
         i.state = .active
         if ins[m.fileId] == nil {
             ins[m.fileId] = i; order.append(m.fileId)
-            i.pullId = m.pullId; i.dest = destination
+            i.pullId = m.pullId; i.relPath = m.relPath ?? m.name; i.dest = destination
         }
         Log.write("receiving \(i.name) (\(m.size) bytes)" + (have > 0 ? ", resuming at \(have)" : ""))
-        server?.sendAction(FileAccept(fileId: m.fileId, offset: have), to: deviceId)
+        let accept = FileAccept(fileId: m.fileId, offset: have)
+        i.acceptId = accept.id
+        server?.sendAction(accept, to: deviceId)
         publish(force: true)
         return Ack(refId: m.id, ok: true)
+    }
+
+    private func failReceive(_ i: In, reason: String) {
+        discard(i)
+        i.state = .failed
+        i.error = reason
+        publish(force: true)
+        if let pid = i.pullId { onPullFileFinished(pid, nil) } else { notifyFinished(info(i)) }
     }
 
     private func chunk(_ m: FileChunk, _ payload: Data, from deviceId: String) -> Ack {
@@ -374,11 +450,18 @@ public final class FilesFeature: XyncFeature {
         guard m.offset == i.written, payload.count == m.payloadSize, (1...Self.chunk).contains(payload.count),
               Int64(payload.count) <= i.size - i.written else { return Ack(refId: m.id, ok: false, error: "bad_offset") }
         guard let space = try? i.part.resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity,
-              space >= payload.count + (32 << 20) else { return Ack(refId: m.id, ok: false, error: "failed") }
+              space >= payload.count + (32 << 20) else {
+            failReceive(i, reason: "not enough disk space")
+            return Ack(refId: m.id, ok: false, error: "failed")
+        }
         do {
             try h.seek(toOffset: UInt64(i.written))
             try h.write(contentsOf: payload)
-        } catch { return Ack(refId: m.id, ok: false, error: "failed") }
+        } catch {
+            failReceive(i, reason: "couldn't save")
+            return Ack(refId: m.id, ok: false, error: "failed")
+        }
+        i.acceptId = nil
         i.written += Int64(payload.count)
         i.sinceSync += Int64(payload.count)
         if i.sinceSync >= 4 << 20 { try? h.synchronize(); i.sinceSync = 0 } // not every chunk (§6.5)
@@ -390,12 +473,19 @@ public final class FilesFeature: XyncFeature {
         guard let i = ins[m.fileId], i.deviceId == deviceId else { return .handled(Ack(refId: m.id, ok: false, error: "not_found")) }
         if i.state == .done { return .handled(Ack(refId: m.id, ok: true)) } // our ack was lost
         guard i.state == .active, i.written == i.size else { return .handled(Ack(refId: m.id, ok: false, error: "bad_offset")) }
-        try? i.handle?.synchronize(); try? i.handle?.close(); i.handle = nil
+        do {
+            try i.handle?.synchronize()
+            try i.handle?.close()
+            i.handle = nil
+        } catch {
+            failReceive(i, reason: "couldn't save")
+            return .handled(Ack(refId: m.id, ok: false, error: "failed"))
+        }
         i.state = .verifying
         publish(force: true)
         let part = i.part
         hashQueue.async { [weak self] in
-            let h = Self.sha256(of: part)
+            let h = Self.sha256(of: part, verification: i.verification)
             self?.server?.queue.async {
                 guard let self, self.ins[i.fileId] === i, i.state == .verifying else { return }
                 let ack: Ack
@@ -409,7 +499,7 @@ public final class FilesFeature: XyncFeature {
                     i.state = .failed; i.error = damaged ? "file damaged in transit" : "couldn't save"
                     ack = Ack(refId: m.id, ok: false, error: damaged ? "sha256_mismatch" : "failed")
                 }
-                self.server?.send(ack, to: i.deviceId)
+                self.server?.sendDeferredAck(ack, to: i.deviceId)
                 self.publish(force: true)
                 if let pid = i.pullId { self.onPullFileFinished(pid, i.state == .done ? i.finalURL : nil) } else { self.notifyFinished(self.info(i)) }
             }
@@ -423,8 +513,9 @@ public final class FilesFeature: XyncFeature {
         let fm = FileManager.default
         var folder = directory, name = i.name
         if let d = i.dest {
+            guard let pid = i.pullId, let rel = i.relPath, pullDestination(pid, rel) == d else { return nil }
             folder = d.deletingLastPathComponent(); name = d.lastPathComponent
-            try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            do { try fm.createDirectory(at: folder, withIntermediateDirectories: true) } catch { return nil }
         }
         var dest = folder.appendingPathComponent(name)
         let stem = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
@@ -441,13 +532,20 @@ public final class FilesFeature: XyncFeature {
     }
 
     private func discard(_ i: In) {
+        i.verification.cancel()
         try? i.handle?.close(); i.handle = nil
         try? FileManager.default.removeItem(at: i.part)
         try? FileManager.default.removeItem(at: i.part.deletingPathExtension().appendingPathExtension("json"))
     }
 
     private func finish(_ o: Out, _ state: TransferInfo.State, _ error: String?) {
+        guard !info(o).finished else { return }
         o.state = state; o.error = error; o.inflight.removeAll()
+        if state != .done { o.verification.cancel() }
+        if state == .failed, o.accepted {
+            server?.sendAction(FileCancel(fileId: o.fileId, reason: "failed"), to: o.deviceId)
+        }
+        startPending(to: o.deviceId)
         try? o.handle?.close(); o.handle = nil
         if state != .done, let error { Log.write("sending \(o.name) \(state): \(error)") } else if state == .done { Log.write("sent \(o.name)") }
         publish(force: true)
@@ -461,19 +559,36 @@ public final class FilesFeature: XyncFeature {
         DispatchQueue.main.async { n.fileFinished(t) }
     }
 
+    private var safeIncomingDirectory: Bool {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: incoming.path)
+        return attributes?[.type] as? FileAttributeType == .typeDirectory
+    }
+
     private func cleanupPartials() {
+        guard safeIncomingDirectory else { return }
         let fm = FileManager.default
         for f in (try? fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [] {
-            let date = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-            if Date().timeIntervalSince(date) > Self.partialTTL { try? fm.removeItem(at: f) }
+            let stem = f.deletingPathExtension().lastPathComponent
+            guard ["json", "xyncpart"].contains(f.pathExtension),
+                  isProtocolId(stem) || (stem.count == 64 && stem.allSatisfy(\.isHexDigit)),
+                  let attrs = try? fm.attributesOfItem(atPath: f.path),
+                  attrs[.type] as? FileAttributeType == .typeRegular,
+                  let date = attrs[.modificationDate] as? Date,
+                  Date().timeIntervalSince(date) > Self.partialTTL else { continue }
+            try? fm.removeItem(at: f)
         }
     }
 
-    static func sha256(of url: URL) -> String? {
+    static func sha256(of url: URL, verification: Progress? = nil) -> String? {
         guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? h.close() }
         var hasher = SHA256()
-        while let d = try? h.read(upToCount: 1 << 20), !d.isEmpty { hasher.update(data: d) }
+        do {
+            while let d = try h.read(upToCount: 1 << 20), !d.isEmpty {
+                guard verification?.isCancelled != true else { return nil }
+                hasher.update(data: d)
+            }
+        } catch { return nil }
         return Data(hasher.finalize()).hex
     }
 

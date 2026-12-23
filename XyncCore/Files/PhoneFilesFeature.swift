@@ -45,8 +45,9 @@ public final class PhoneFilesFeature: XyncFeature {
         let isDir: Bool
         var expected: Int?
         var ok = 0, failed = 0
-        let completion: (Error?) -> Void
-        init(root: URL, isDir: Bool, completion: @escaping (Error?) -> Void) { self.root = root; self.isDir = isDir; self.completion = completion }
+        var saved: URL?
+        let completion: (URL?, Error?) -> Void
+        init(root: URL, isDir: Bool, completion: @escaping (URL?, Error?) -> Void) { self.root = root; self.isDir = isDir; self.completion = completion }
     }
 
     private weak var server: XyncServer?
@@ -61,7 +62,7 @@ public final class PhoneFilesFeature: XyncFeature {
     public init(files: FilesFeature) { self.files = files }
 
     public func selectionChanged() {
-        for p in pulls.values { p.completion(PullError.phone("offline")) }
+        for p in pulls.values { p.completion(nil, PullError.phone("offline")) }
         for e in edits { e.completion("offline") }
         pulls = [:]
         edits = []
@@ -73,7 +74,7 @@ public final class PhoneFilesFeature: XyncFeature {
     public func attach(to server: XyncServer) {
         self.server = server
         files.addPullHandler(.init(destination: { [weak self] pullId, relPath in self?.destination(pullId, relPath) },
-                                   finished: { [weak self] pullId, saved in self?.pullFileFinished(pullId, saved != nil) }))
+                                   finished: { [weak self] pullId, saved in self?.pullFileFinished(pullId, saved) }))
         files.onUploadFinished = { [weak self] dir in self?.uploadFinished(dir) }
     }
 
@@ -83,6 +84,7 @@ public final class PhoneFilesFeature: XyncFeature {
     public func list(_ path: String) {
         server?.forSelection { [self] in
             state.path = path
+            listRequest = nil
             guard let server, let phone = server.selectedConnected else {
                 state.error = "offline"; state.loading = false; publish(); return
             }
@@ -105,8 +107,14 @@ public final class PhoneFilesFeature: XyncFeature {
     /// Copy a phone file or folder to `root` (the exact URL it should end up at). `completion` runs once
     /// every file arrived (nil) or something failed, on any thread.
     public func pull(_ path: String, isDir: Bool, to root: URL, selection: UUID? = nil, completion: @escaping (Error?) -> Void = { _ in }) {
-        server?.forSelection(selection, otherwise: { completion(PullError.phone("offline")) }) { [self] in
-            guard let server, let phone = server.selectedConnected else { completion(PullError.phone("offline")); return }
+        beginPull(path, isDir: isDir, to: root, selection: selection) { _, error in completion(error) }
+    }
+
+    private func beginPull(_ path: String, isDir: Bool, to root: URL, selection: UUID? = nil,
+                           completion: @escaping (URL?, Error?) -> Void) {
+        guard let server else { completion(nil, PullError.phone("offline")); return }
+        server.forSelection(selection, otherwise: { completion(nil, PullError.phone("offline")) }) { [self] in
+            guard let phone = server.selectedConnected else { completion(nil, PullError.phone("offline")); return }
             let m = FsPull(path: path)
             pulls[m.id] = Pull(root: root, isDir: isDir, completion: completion)
             state.activePulls = pulls.count
@@ -131,8 +139,8 @@ public final class PhoneFilesFeature: XyncFeature {
             dest = files.directory.appendingPathComponent(ext.isEmpty || entry.dir ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)")
             n += 1
         }
-        let url = dest
-        pull(FilesFeature.joinPath([folder, entry.name]), isDir: entry.dir, to: url) { error in completion(error == nil ? url : nil) }
+        // FilesFeature may have picked a different free name if another download finished first.
+        beginPull(FilesFeature.joinPath([folder, entry.name]), isDir: entry.dir, to: dest) { saved, _ in completion(saved) }
     }
 
     // MARK: changing files on the phone (UI, any thread). `completion` gets nil, or an fs.changed error /
@@ -174,9 +182,17 @@ public final class PhoneFilesFeature: XyncFeature {
         e.completion(error)
     }
 
-    /// A new session: answers to changes sent in the last one are lost.
-    public func peerSnapshot(_ snapshot: SyncSnapshot, from deviceId: String) {
-        for e in edits { finishEdit(e.id, "disconnected") }
+    /// A snapshot may arrive during a long copy. Only an actual disconnect invalidates edits.
+    public func disconnected(_ deviceId: String) {
+        guard deviceId == server?.selectedDeviceId else { return }
+        listRequest = nil
+        state.loading = false
+        state.error = "offline"
+        let pending = edits
+        edits.removeAll()
+        state.edits = []
+        publish()
+        for e in pending { e.completion("disconnected") }
     }
 
     // MARK: phone -> Mac
@@ -188,22 +204,32 @@ public final class PhoneFilesFeature: XyncFeature {
             guard l.refId == listRequest else { return .handled(nil) } // an older request: ignore
             listRequest = nil
             state.loading = false
-            state.error = l.error
-            if l.error == nil {
+            let valid = l.path == state.path && l.entries.allSatisfy {
+                !$0.name.isEmpty && $0.name != "." && $0.name != ".." && !$0.name.contains("/") && $0.size >= 0
+            }
+            state.error = valid ? l.error : "failed"
+            if state.error == nil {
                 state.entries = l.entries
                 state.listedPath = l.path
                 if l.path.isEmpty { state.volumes = l.entries }
-            } else if l.error == "permission_denied" {
-                state.entries = []; state.listedPath = l.path
+            } else {
+                state.entries = []; state.listedPath = nil
             }
             Log.write("files: listed \(l.entries.count) entries" + (l.error.map { " (\($0))" } ?? ""))
             publish()
         case let p as FsPulling:
             guard let pull = pulls[p.refId] else { return .handled(nil) }
             if let e = p.error { complete(p.refId, PullError.phone(e)); return .handled(nil) }
+            guard p.files >= 0, p.bytes >= 0, pull.isDir || p.files == 1 else {
+                complete(p.refId, PullError.phone("failed"))
+                return .handled(nil)
+            }
             pull.expected = p.files
             Log.write("files: pulling \(p.files) files, \(p.bytes) bytes")
-            if p.files == 0 && pull.isDir { try? FileManager.default.createDirectory(at: pull.root, withIntermediateDirectories: true) }
+            if p.files == 0 {
+                do { try FileManager.default.createDirectory(at: pull.root, withIntermediateDirectories: true) }
+                catch { complete(p.refId, error); return .handled(nil) }
+            }
             checkDone(p.refId)
         case let c as FsChanged:
             finishEdit(c.refId, c.error)
@@ -218,13 +244,21 @@ public final class PhoneFilesFeature: XyncFeature {
     private func destination(_ pullId: String, _ relPath: String) -> URL? {
         guard let p = pulls[pullId] else { return nil }
         // relPath starts with the pulled item's own name, which becomes `root`
-        let rest = relPath.split(separator: "/").dropFirst().map { FilesFeature.sanitize(String($0)) }
-        return rest.reduce(p.root) { $0.appendingPathComponent($1) }
+        let parts = relPath.split(separator: "/", omittingEmptySubsequences: false)
+        guard (p.isDir ? parts.count > 1 : parts.count == 1),
+              parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else { return nil }
+        var target = p.root
+        for segment in parts.dropFirst() {
+            // Don't merge downloads into a pre-existing link to another location.
+            if (try? FileManager.default.destinationOfSymbolicLink(atPath: target.path)) != nil { return nil }
+            target.appendPathComponent(FilesFeature.sanitize(String(segment)))
+        }
+        return target
     }
 
-    private func pullFileFinished(_ pullId: String, _ ok: Bool) {
+    private func pullFileFinished(_ pullId: String, _ saved: URL?) {
         guard let p = pulls[pullId] else { return }
-        if ok { p.ok += 1 } else { p.failed += 1 }
+        if let saved { p.ok += 1; p.saved = saved } else { p.failed += 1 }
         checkDone(pullId)
     }
 
@@ -238,7 +272,7 @@ public final class PhoneFilesFeature: XyncFeature {
         state.activePulls = pulls.count
         publish()
         Log.write("files: pull \(error == nil ? "finished" : "failed: \(error!.localizedDescription)")")
-        p.completion(error)
+        p.completion(error == nil ? (p.isDir ? p.root : p.saved) : nil, error)
     }
 
     // MARK: uploads

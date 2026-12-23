@@ -28,6 +28,7 @@ public final class H264Decoder {
         if let s = session { VTDecompressionSessionInvalidate(s) }
         session = nil
         format = nil
+        dimensions = nil
         sps = nil
         pps = nil
     }
@@ -64,8 +65,7 @@ public final class H264Decoder {
             }
         }
         if let s = newSps, let p = newPps, s != sps || p != pps || format == nil {
-            if let old = session { VTDecompressionSessionInvalidate(old) }
-            session = nil
+            invalidate()
             sps = s; pps = p
             guard makeFormat() else { onError?(); return false }
         }
@@ -120,8 +120,10 @@ public final class H264Decoder {
             }
         }
         guard status == noErr, let fmt else { return false }
+        let size = CMVideoFormatDescriptionGetDimensions(fmt)
+        guard MirrorInfo.validSize(width: Int(size.width), height: Int(size.height)) else { return false }
         format = fmt
-        dimensions = CMVideoFormatDescriptionGetDimensions(fmt)
+        dimensions = size
         return true
     }
 

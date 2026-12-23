@@ -95,7 +95,7 @@ struct HomePage: View {
     /// The rows show contact photos, which need the contacts.
     private func loadContacts() {
         let pb = model.state.phoneBook
-        if model.connectedPhone != nil, !pb.contactsLoaded, !pb.loadingContacts { model.phoneBook.refreshContacts() }
+        if model.connectedPhone != nil, pb.contactsNeeded, !pb.loadingContacts { model.phoneBook.refreshContacts() }
     }
 }
 

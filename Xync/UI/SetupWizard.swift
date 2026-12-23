@@ -27,15 +27,9 @@ struct SetupWizard: View {
             // pairing mode already on (started from the menu bar): straight to the code
             if let until = model.state.pairingModeUntil, until > Date() { step = .scan }
         }
-        .onChange(of: model.state.phones.isEmpty) { _, empty in
-            guard !empty else { return }
-            step = .connected
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    model.section = .home
-                    model.showSetup = false
-                }
-            }
+        .onChange(of: model.state.phones.isEmpty, initial: true) { _, empty in
+            if !empty { step = .connected }
+            else if step == .connected { step = .welcome }
         }
     }
 

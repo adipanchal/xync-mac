@@ -55,64 +55,6 @@ extension AppModel {
     }
 }
 
-struct BatteryLabel: View {
-    let battery: BatteryView
-    var body: some View {
-        let symbol = battery.charging ? "battery.100percent.bolt"
-            : battery.level > 75 ? "battery.100percent" : battery.level > 50 ? "battery.75percent"
-            : battery.level > 25 ? "battery.50percent" : battery.level > 10 ? "battery.25percent" : "battery.0percent"
-        Label("\(battery.level)%", systemImage: symbol)
-            .font(.caption)
-            .foregroundStyle(battery.level <= 15 && !battery.charging ? .red : .primary)
-    }
-}
-
-/// Round icon used for the phone and the feature rows.
-struct Glyph: View {
-    let symbol: String
-    var size: CGFloat = 36
-    var tint: Color = .accentColor
-    var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: size * 0.45, weight: .medium))
-            .foregroundStyle(tint)
-            .frame(width: size, height: size)
-            .background(Circle().fill(tint.opacity(0.15)))
-    }
-}
-
-/// A big square button: icon on top, label below.
-struct ActionTile: View {
-    let symbol: String
-    let title: String
-    var badge: Int = 0
-    var disabled = false
-    let action: () -> Void
-    @State private var hover = false
-
-    var body: some View {
-        Button(action: action) {
-            VStack(spacing: 6) {
-                Image(systemName: symbol).font(.system(size: 20)).frame(height: 24)
-                Text(title).font(.system(size: 12, weight: .medium)).lineLimit(1)
-            }
-            .frame(maxWidth: .infinity).padding(.vertical, 12)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(hover && !disabled ? 0.12 : 0.06)))
-            .overlay(alignment: .topTrailing) {
-                if badge > 0 {
-                    Text("\(badge)").font(.caption2.bold()).foregroundStyle(.white)
-                        .padding(.horizontal, 6).padding(.vertical, 1).background(Capsule().fill(.red)).padding(6)
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 12))
-        }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .opacity(disabled ? 0.45 : 1)
-        .onHover { hover = $0 }
-    }
-}
-
 /// "Disconnect" while the phone is connected or being looked for, "Connect" after that.
 struct DisconnectButton: View {
     @EnvironmentObject var model: AppModel
@@ -143,7 +85,7 @@ extension View {
     }
 }
 
-/// "Connect a phone": opens pairing for 5 minutes and explains what to do on the phone.
+/// "Connect a phone": opens pairing for 2 minutes and explains what to do on the phone.
 struct ConnectPhoneButton: View {
     @EnvironmentObject var model: AppModel
     var prominent = true
@@ -385,22 +327,6 @@ extension SectionCard where Accessory == EmptyView {
          @ViewBuilder content: () -> Content) {
         self.title = title; self.subtitle = subtitle; self.padding = padding; self.fillHeight = fillHeight
         self.accessory = EmptyView(); self.content = content()
-    }
-}
-
-/// Small capsule: a coloured dot and a word ("Connected", "Off").
-struct StatusPill: View {
-    let text: String
-    let color: Color
-    var onDark = false
-    var body: some View {
-        HStack(spacing: 5) {
-            Circle().fill(color).frame(width: 7, height: 7)
-            Text(text).font(.caption.weight(.medium))
-        }
-        .padding(.horizontal, 8).padding(.vertical, 3)
-        .foregroundStyle(onDark ? Color.white.opacity(0.92) : Color.primary)
-        .background(Capsule().fill(onDark ? Color.white.opacity(0.14) : color.opacity(0.14)))
     }
 }
 

@@ -65,7 +65,7 @@ the Mac turns the phone away with `error {code:"unlicensed"}` (PROTOCOL.md §4.1
 - Xync stores the license in the protected value of the login Keychain item
   `com.theadidev.xync.mac.license`. After verifying the saved value, it clears legacy copies
   in preferences and Keychain attributes. macOS may request Keychain access after an update.
-  If the Keychain is unavailable, restore access and reopen Xync.
+  If the Keychain is unavailable, unlock it, allow Xync access and click **Try Again**.
 - **Testing the trial in a debug build**: `defaults write com.theadidev.xync.mac XyncOfficialBuild -bool YES`
   makes it behave like the official build (`defaults delete … XyncOfficialBuild` undoes it).
 - **Test checkout**: run `npm run dev` in `xync-web` and launch the debug app with the
@@ -100,8 +100,10 @@ the same tool with `-f`.
 1. In `project.yml`, raise `CFBundleShortVersionString` and `CFBundleVersion` for Xync and
    XyncShare. Sparkle compares `CFBundleVersion`, so it must go up every time. Then run `xcodegen`.
 2. Optional: put release notes in `release-notes/<version>.html`.
-3. Run `scripts/release.sh`. It writes `build/release/Xync-<version>.dmg` and
-   `build/release/appcast.xml`.
+3. Run `scripts/release.sh`. It runs the test suite, then builds and notarizes the app and installer.
+   It checks the version, download address, size and Sparkle signature in `build/release/appcast.xml`
+   against the exported app and `build/release/Xync-<version>.dmg`. Only use the outputs if the script succeeds.
+   Test installation and upgrade on a separate Mac, including Keychain access, activation and reconnecting a paired phone.
 4. On GitHub, create release `v<version>` on adipanchal/xync-mac, attach **both** files, and keep
    it marked "latest". Installed apps read
    `https://github.com/adipanchal/xync-mac/releases/latest/download/appcast.xml`.

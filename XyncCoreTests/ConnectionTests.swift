@@ -1,4 +1,5 @@
 @testable import XyncCore
+import Network
 import XCTest
 
 /// Real XyncServer ⇄ Python reference phone (fakepeer): removing, pairing again, and disconnecting without unpairing (§4.11).
@@ -13,6 +14,27 @@ final class ConnectionInteropTests: XCTestCase {
             if Date() > end { XCTFail("timed out: \(what)\n--- fakepeer ---\n\(out)"); return }
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
         }
+    }
+
+    func testStopClearsPairingAndRestartsListener() {
+        let suite = "xync-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        defer { server.stop() }
+        var state = XyncState()
+        server.onState = { state = $0 }
+        server.start()
+        server.startPairingMode()
+        waitUntil(5, "pairing available") { state.listening && state.pairingQR != nil }
+        server.stop()
+        waitUntil(3, "stopped") { !state.listening }
+        XCTAssertNil(state.port)
+        XCTAssertNil(state.pairingQR)
+        XCTAssertNil(state.pairingModeUntil)
+        server.start()
+        waitUntil(5, "listening again") { state.listening && state.port != nil }
+        XCTAssertNil(state.pairingQR)
     }
 
     /// QR pairing (§4.12): pairs with no code on either side; the same QR afterwards is refused, and so is a wrong secret.
@@ -341,8 +363,10 @@ final class SecurityBoundaryTests: XCTestCase {
 
     func testQRReservedBeforePairConfirmation() throws {
         let shown = expectation(description: "QR displayed")
+        let renewed = expectation(description: "QR renewed after an interrupted scan")
         var qr: String?
         server.onState = { s in
+            if let qr, let next = s.pairingQR, next != qr { renewed.fulfill() }
             if qr == nil, let uri = s.pairingQR { qr = uri; shown.fulfill() }
         }
         server.startPairingMode()
@@ -352,10 +376,75 @@ final class SecurityBoundaryTests: XCTestCase {
         let transcript = Data("synthetic".utf8)
         let proof = QRPairing.proof(secret: secret, transcript: transcript)
         server.queue.sync {
-            XCTAssertTrue(server.checkQRProof(proof, transcript: transcript, connectionId: UUID()))
+            let peer = PeerConnection(connection: NWConnection(host: "127.0.0.1", port: 1, using: .tcp),
+                                      queue: server.queue, server: server, identity: server.identity)
+            XCTAssertTrue(server.checkQRProof(proof, transcript: transcript, connectionId: peer.id))
+            XCTAssertFalse(server.checkQRProof(proof, transcript: transcript, connectionId: UUID()))
+            server.connectionClosed(peer, reason: "interrupted scan")
             XCTAssertFalse(server.checkQRProof(proof, transcript: transcript, connectionId: UUID()))
         }
+        wait(for: [renewed], timeout: 2)
         server.cancelPairingMode()
+    }
+
+    func testOfflineDeferredAckAvailableOnRetry() {
+        pairing.save(phone("a"))
+        let done = FileDone(fileId: newId(), sha256: "hash")
+        server.queue.sync {
+            let dedupe = server.dedupe(for: "a")
+            guard case .new = dedupe.check(done.id) else { return XCTFail("new action marked duplicate") }
+            server.sendDeferredAck(Ack(refId: done.id, ok: true), to: "a")
+            guard case .duplicate(let result) = dedupe.check(done.id) else { return XCTFail("lost action") }
+            XCTAssertEqual(result?.refId, done.id)
+            XCTAssertEqual(result?.ok, true)
+        }
+    }
+
+    func testCallsAndPlaybackFollowLivePhoneAndClearAfterDisconnect() {
+        pairing.save(phone("a"))
+        pairing.save(phone("b"))
+        let calls = CallsFeature(), player = PlayerFeature()
+        var latest: NowPlaying?
+        player.onChange = { latest = $0 }
+        let switched = expectation(description: "fresh call on a")
+        let removed = expectation(description: "disconnected call gone")
+        var displayedCall = false
+        server.onState = { s in
+            guard s.selectedDeviceId == "a" else { return }
+            if !displayedCall {
+                XCTAssertEqual(s.call?.number, "123")
+                XCTAssertEqual(s.call?.state, .active)
+                displayedCall = true
+                switched.fulfill()
+            } else if s.call == nil { removed.fulfill() }
+        }
+        server.register(calls)
+        server.register(player)
+        server.queue.sync {
+            XCTAssertTrue(calls.handlesAllPhones)
+            XCTAssertTrue(player.handlesAllPhones)
+            calls.peerSnapshot(SyncSnapshot(notifications: [], dnd: DndView(on: false),
+                                            call: CallView(state: "ringing", number: "123")), from: "a")
+            _ = calls.handle(CallState(state: "active", number: "123"), payload: Data(), from: "a")
+            for id in ["b", "a"] {
+                let song = PlayerState(active: true, title: id, artKey: "same", payloadSize: 1)
+                _ = player.handle(song, payload: Data(id.utf8), from: id)
+            }
+            XCTAssertEqual(latest?.deviceId, "b")
+        }
+        server.selectPhone("a")
+        wait(for: [switched], timeout: 2)
+        server.queue.sync {
+            XCTAssertEqual(latest?.deviceId, "a")
+            XCTAssertEqual(latest?.artwork, Data("a".utf8))
+            calls.disconnected("a")
+            player.disconnected("a")
+            XCTAssertNil(latest)
+        }
+        wait(for: [removed], timeout: 2)
+        server.onState = nil
+        server.forget(deviceId: "a")
+        server.queue.sync { XCTAssertEqual(latest?.deviceId, "b") }
     }
 
     func testWrongOwnerAndSizeCannotGrowPartial() throws {

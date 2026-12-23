@@ -114,6 +114,7 @@ final class ProtocolTests: XCTestCase {
         let b = q.add(CallAction(action: "answer", ts: now))
         XCTAssertEqual(q.forResend().map(\.message.id), [a.message.id, b.message.id])
         now += 11_000
+        XCTAssertEqual(q.forResend().map(\.message.id), [a.message.id], "do not dial an expired call before the timer fires")
         XCTAssertEqual(q.expired().map(\.message.id), [b.message.id])
         XCTAssertNotNil(q.ack(a.message.id))
         XCTAssertEqual(q.count, 0)

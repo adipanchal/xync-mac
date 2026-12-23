@@ -95,9 +95,11 @@ struct MessagesPane: View {
         .onAppear {
             model.sms.refreshThreads()
             // names and photos in the list come from Contacts
-            if !model.state.phoneBook.contactsLoaded { model.phoneBook.refreshContacts() }
+            if model.state.phoneBook.contactsNeeded { model.phoneBook.refreshContacts() }
         }
-        .onChange(of: model.connectedPhone?.id) { _, id in if id != nil && sms.threads.isEmpty { model.sms.refreshThreads() } }
+        .onChange(of: model.connectedPhone?.id) { _, id in
+            if id != nil { model.sms.refreshThreads(selection: model.state.selectionID) }
+        }
         .onAppear(perform: openRequestedConversation)
         .onChange(of: model.composeTo) { _, _ in openRequestedConversation() }
     }
@@ -120,14 +122,14 @@ struct MessagesPane: View {
 
     /// Opens the conversation with this number, if there is one.
     private func openExisting(_ number: String, _ draft: String) -> Bool {
-        guard let t = model.state.sms.threads.first(where: { $0.addresses.contains { numberKey($0) == numberKey(number) } }) else { return false }
+        guard let t = model.state.sms.threads.first(where: { $0.matchesRecipient(number) }) else { return false }
         open(t.threadId, draft: draft)
         return true
     }
 
     /// The open conversation's number, if it is one that can be called (not "JX-SBIUPI-S").
     private func openNumber(_ sms: SmsState) -> String? {
-        guard let a = sms.threads.first(where: { $0.threadId == selection })?.addresses.first, !isBusinessSender(a) else { return nil }
+        guard let a = sms.threads.first(where: { $0.threadId == selection })?.directAddress, !isBusinessSender(a) else { return nil }
         return a
     }
 
@@ -138,12 +140,6 @@ struct MessagesPane: View {
         open(id)
         proxy.scrollTo(id)
     }
-}
-
-/// Numbers match on their last 10 digits; senders like "JX-SBIUPI-S" have none and must match as written.
-private func numberKey(_ s: String) -> String {
-    let digits = s.filter(\.isNumber)
-    return s.contains(where: \.isLetter) || digits.isEmpty ? s.lowercased() : String(digits.suffix(10))
 }
 
 /// Banks and shops write from a name ("JX-SBIUPI-S"), not a number.
@@ -263,8 +259,17 @@ private struct ChatView: View {
                 .chatBarBackground(.top)
                 .allowsHitTesting(false)
             }
-            .softFooterBar { Composer(text: $draft, send: send) }
+            .softFooterBar {
+                if thread.directAddress == nil {
+                    Text("Open this conversation on your phone to reply.").font(.callout).padding()
+                } else {
+                    Composer(text: $draft, send: send)
+                }
+            }
             .onAppear { model.sms.loadMessages(thread.threadId, selection: selection) }
+            .onChange(of: model.connectedPhone?.id) { _, id in
+                if id != nil { model.sms.loadMessages(thread.threadId, selection: selection) }
+            }
             .task(id: contact?.contactId) {
                 if let c = contact, c.hasPhoto == true { model.phoneBook.requestPhotos([c.contactId], large: false) }
             }
@@ -275,7 +280,7 @@ private struct ChatView: View {
     }
 
     private func send(_ text: String) {
-        guard let address = thread.addresses.first else { return }
+        guard let address = thread.directAddress else { return }
         model.sms.send(to: address, body: text, threadId: thread.threadId, selection: selection)
     }
 }
@@ -292,7 +297,7 @@ private struct Transcript: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     if let loadEarlier {
-                        Button("Load Earlier Messages", action: loadEarlier).buttonStyle(.link).font(.system(size: 12)).padding(.vertical, 8)
+                        Button("Load Earlier Messages", action: loadEarlier).disabled(loading).buttonStyle(.link).font(.system(size: 12)).padding(.vertical, 8)
                     }
                     if loading && messages.isEmpty { ProgressView().padding() }
                     ForEach(lines) { l in

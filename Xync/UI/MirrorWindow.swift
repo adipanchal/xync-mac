@@ -3,6 +3,28 @@ import AVFoundation
 import XyncCore
 import SwiftUI
 
+/// Keep at most one decoded frame waiting for AppKit, including during a resize or menu interaction.
+private final class PendingVideoFrame: @unchecked Sendable {
+    private let lock = NSLock()
+    private var latest: CVPixelBuffer?
+
+    func offer(_ frame: CVPixelBuffer) -> Bool {
+        lock.withLock {
+            let needsDisplay = latest == nil
+            latest = frame
+            return needsDisplay
+        }
+    }
+
+    @discardableResult
+    func take() -> CVPixelBuffer? {
+        lock.withLock {
+            defer { latest = nil }
+            return latest
+        }
+    }
+}
+
 /// The phone's screen floating on the desktop, like iPhone Mirroring: no title bar, rounded corners,
 /// resizable (aspect kept), mouse/keys → phone input. Its buttons are in a bar that appears above it
 /// when the pointer nears the top.
@@ -12,6 +34,8 @@ final class MirrorWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var bar: MirrorBar?
     private let video = MirrorVideoView()
+    private let pending = PendingVideoFrame()
+    private var status: MirrorInfo.Status = .idle
     private let overlay = NSHostingView(rootView: MirrorOverlay(info: MirrorInfo(), phone: ""))
     private var lastSize = CGSize.zero
 
@@ -19,8 +43,12 @@ final class MirrorWindowController: NSObject, NSWindowDelegate {
         self.feature = feature
         super.init()
         video.feature = feature
-        feature.onFrame = { [weak video] buffer in
-            DispatchQueue.main.async { video?.show(buffer) }
+        feature.onFrame = { [weak self, pending] buffer in
+            guard pending.offer(buffer) else { return }
+            DispatchQueue.main.async {
+                guard let frame = pending.take(), let self, self.status == .streaming else { return }
+                self.video.show(frame)
+            }
         }
     }
 
@@ -67,6 +95,18 @@ final class MirrorWindowController: NSObject, NSWindowDelegate {
     /// `screen`: the phone's real size in pixels, if known (§6.13).
     func update(_ info: MirrorInfo, phoneName: String, screen: CGSize?) {
         guard let window else { return }
+        if status != info.status {
+            status = info.status
+            if status != .streaming {
+                pending.take()
+                video.clear()
+                lastSize = .zero
+            }
+            if status == .idle, window.isVisible || window.isMiniaturized {
+                window.close()
+                return
+            }
+        }
         overlay.rootView = MirrorOverlay(info: info, phone: phoneName)
         // nothing to watch: keep the close button in sight
         if case .ended = info.status { bar?.pinned = window.isVisible } else { bar?.pinned = info.status == .requesting && window.isVisible }
@@ -108,6 +148,8 @@ final class MirrorWindowController: NSObject, NSWindowDelegate {
         bar?.pinned = false
         bar?.hide()
         feature.stop()
+        status = .idle
+        pending.take()
         video.clear()
         lastSize = .zero
     }
@@ -365,16 +407,23 @@ final class MirrorVideoView: NSView {
         r.enqueue(sample)
     }
 
-    func clear() { display.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil) }
+    func clear() {
+        scrollWork?.cancel()
+        scrollWork = nil
+        scrollPoint = nil
+        pendingMove = nil
+        display.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+    }
 
     /// Where the video is drawn inside the view (aspect fit).
     private var videoRect: CGRect {
-        let size = display.sampleBufferRenderer.status == .rendering ? bounds.size : bounds.size
-        return AVMakeRect(aspectRatio: window?.contentAspectRatio ?? size, insideRect: bounds)
+        guard let ratio = window?.contentAspectRatio, ratio.width > 0, ratio.height > 0 else { return bounds }
+        return AVMakeRect(aspectRatio: ratio, insideRect: bounds)
     }
 
     private func normalized(_ p: CGPoint) -> (Double, Double) {
         let r = videoRect
+        guard r.width > 0, r.height > 0 else { return (0, 0) }
         let x = (p.x - r.minX) / r.width
         let y = 1 - (p.y - r.minY) / r.height // AppKit's y goes up
         return (Double(min(max(x, 0), 1)), Double(min(max(y, 0), 1)))

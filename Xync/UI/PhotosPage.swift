@@ -3,7 +3,6 @@ import ImageIO
 import AppKit
 import XyncCore
 import Combine
-import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -35,7 +34,11 @@ final class PhotosModel: ObservableObject {
     /// Originals already copied to the temporary folder for Open / Play, this session.
     private var opened: [String: URL] = [:]
 
-    init() { grid.countLimit = 5000; sharpCache.totalCostLimit = 250_000_000 }
+    init() {
+        grid.countLimit = 5000
+        grid.totalCostLimit = 128 * 1024 * 1024
+        sharpCache.totalCostLimit = 250_000_000
+    }
 
     private(set) var generation = UUID()
     func reset() {
@@ -75,7 +78,7 @@ final class PhotosModel: ObservableObject {
             thumbsArrived.send(Set(images.keys))
         } else {
             for (id, i) in images {
-                grid.setObject(i, forKey: id as NSString)
+                grid.setObject(i, forKey: id as NSString, cost: Int(i.size.width * i.size.height) * 4)
                 if coverIds.contains(id) { covers[id] = i }
             }
             thumbsArrived.send(Set(images.keys))
@@ -109,9 +112,12 @@ final class PhotosModel: ObservableObject {
     /// Decode JPEGs off the main thread (ImageIO), so scrolling never waits on it.
     nonisolated static func decode(_ data: [String: Data]) -> [String: NSImage] {
         var out: [String: NSImage] = [:]
+        let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                       kCGImageSourceShouldCacheImmediately: true,
+                       kCGImageSourceThumbnailMaxPixelSize: 1600] as CFDictionary
         for (id, d) in data {
             guard let src = CGImageSourceCreateWithData(d as CFData, nil),
-                  let cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { continue }
+                  let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, options) else { continue }
             out[id] = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         }
         return out

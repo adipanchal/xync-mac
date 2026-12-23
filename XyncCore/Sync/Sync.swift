@@ -12,6 +12,12 @@ public final class ActionQueue {
         init(_ m: any XyncMessage, _ p: Data, _ policy: Policy) {
             message = m; payload = p; retry = policy.queue; ttlMs = policy.ttlMs
         }
+
+        func expired(at now: Int64) -> Bool {
+            guard let ttlMs else { return false }
+            let (deadline, overflow) = message.ts.addingReportingOverflow(ttlMs)
+            return !overflow && now > deadline
+        }
     }
 
     private var items: [Pending] = []
@@ -33,12 +39,20 @@ public final class ActionQueue {
 
     public func expired() -> [Pending] {
         let now = clock()
-        let gone = items.filter { p in p.ttlMs.map { now - p.message.ts > $0 } ?? false }
-        items.removeAll { p in gone.contains { $0 === p } }
+        var gone: [Pending] = []
+        items.removeAll { p in
+            guard p.expired(at: now) else { return false }
+            gone.append(p)
+            return true
+        }
         return gone
     }
 
-    public func forResend() -> [Pending] { items.filter { $0.retry } }
+    public func forResend() -> [Pending] {
+        // Reconnect may run before the next expiry timer, especially just after wake.
+        let now = clock()
+        return items.filter { $0.retry && !$0.expired(at: now) }
+    }
 
     public func dropNonRetry() -> [Pending] {
         let gone = items.filter { !$0.retry }
