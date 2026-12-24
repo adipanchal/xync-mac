@@ -25,7 +25,7 @@ public struct NotificationsInfo: Equatable {
         public var iconPng: Data? = nil
         /// Its last notification on this Mac (shown or not).
         public var lastNotified: Date? = nil
-        /// It notified in the last 24 hours and since the recent list was last cleared.
+        /// It notified in the last 24 hours.
         public var recent = false
         public var id: String { packageName }
     }
@@ -86,11 +86,6 @@ public final class NotificationsFeature: XyncFeature {
     private var notifiedAt: [String: Date] {
         get { defaults.dictionary(forKey: "appsNotifiedAt") as? [String: Date] ?? [:] }
         set { defaults.set(newValue, forKey: "appsNotifiedAt") }
-    }
-    /// When the user last cleared the recent list.
-    private var recentClearedAt: Date {
-        get { defaults.object(forKey: "recentClearedAt") as? Date ?? .distantPast }
-        set { defaults.set(newValue, forKey: "recentClearedAt") }
     }
     static let recentHours = 24.0
     private var seenApps: [String: String] {
@@ -203,6 +198,12 @@ public final class NotificationsFeature: XyncFeature {
     /// A text or chat message: anything you can reply to, or from an SMS app.
     static func isMessage(_ n: NotificationData) -> Bool { n.canReply || smsApps.contains(n.packageName) }
 
+    /// Phone apps, whose notifications are about calls (the makers' own and Truecaller).
+    private static let phoneApps: Set<String> = ["com.google.android.dialer", "com.samsung.android.dialer", "com.samsung.android.incallui",
+                                                 "com.android.dialer", "com.android.incallui", "com.android.phone",
+                                                 "com.android.server.telecom", "com.truecaller"]
+    static func isTextOrCall(_ packageName: String) -> Bool { smsApps.contains(packageName) || phoneApps.contains(packageName) }
+
     // MARK: Mac -> phone
 
     private func userReplied(_ nid: String, _ text: String) {
@@ -272,10 +273,10 @@ public final class NotificationsFeature: XyncFeature {
         }
     }
 
-    /// Empty the recent list; apps come back to it with their next notification.
-    public func clearRecentApps() {
+    /// The user has seen the failed reply.
+    public func clearFailure() {
         server?.queue.async { [self] in
-            recentClearedAt = Date()
+            lastFailure = nil
             publish()
         }
     }
@@ -341,7 +342,7 @@ public final class NotificationsFeature: XyncFeature {
         let m = muted
         let icons = appIcons
         let times = notifiedAt
-        let since = max(recentClearedAt, Date().addingTimeInterval(-Self.recentHours * 3600))
+        let since = Date().addingTimeInterval(-Self.recentHours * 3600)
         let names = seenApps.merging(phoneApps.mapValues(\.name)) { _, current in current }
         let apps = names.map { pkg, name in
             NotificationsInfo.App(packageName: pkg, name: name, muted: m.contains(pkg), iconPng: phoneApps[pkg]?.icon ?? icons[pkg],

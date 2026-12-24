@@ -200,6 +200,8 @@ final class MirrorChrome: NSObject {
     final class Growth: ObservableObject { @Published var value: CGFloat = 0 }
 
     private let panel: NSPanel
+    /// The frame's shadow, in a panel of its own that clicks pass through: macOS's adds a black line around the glass.
+    private let shade: NSPanel
     private weak var phone: NSWindow?
     private let growth = Growth()
     private var velocity: CGFloat = 0
@@ -216,17 +218,31 @@ final class MirrorChrome: NSObject {
         self.phone = phone
         panel = ChromePanel(contentRect: NSRect(x: 0, y: 0, width: 328, height: 725),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        shade = ShadePanel(contentRect: panel.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         super.init()
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.becomesKeyOnlyIfNeeded = true
-        panel.hidesOnDeactivate = false
-        panel.isReleasedWhenClosed = false
-        panel.isExcludedFromWindowsMenu = true
-        panel.animationBehavior = .none
+        for p in [panel, shade] {
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = false
+            p.becomesKeyOnlyIfNeeded = true
+            p.hidesOnDeactivate = false
+            p.isReleasedWhenClosed = false
+            p.isExcludedFromWindowsMenu = true
+            p.animationBehavior = .none
+        }
+        shade.ignoresMouseEvents = true
+        shade.contentView = NSHostingView(rootView: MirrorShadeView(growth: growth))
         panel.contentView = FirstMouseHostingView(rootView: MirrorChromeView(
             growth: growth, feature: feature, window: phone, onHover: { [weak self] in self?.pointer(nearTop: $0) }))
+    }
+
+    /// The frame's outline: the phone's own corners when tucked away.
+    static func shape(_ size: CGSize, growth g: CGFloat) -> UnevenRoundedRectangle {
+        let radius = MirrorVideoView.cornerRadius(CGSize(width: size.width - edge * 2, height: size.height - edge - strip))
+        let top = radius + (20 - radius) * g
+        let bottom = radius + edge * g // concentric with the phone's corners
+        return UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: bottom,
+                                      bottomTrailingRadius: bottom, topTrailingRadius: top, style: .continuous)
     }
 
     func pointer(nearTop near: Bool) { if near { show() } else { scheduleHide() } }
@@ -242,8 +258,10 @@ final class MirrorChrome: NSObject {
     func place() {
         guard let phone, panel.isVisible else { return }
         let f = phone.frame
-        panel.setFrame(NSRect(x: f.minX - Self.edge, y: f.minY - Self.edge,
-                              width: f.width + Self.edge * 2, height: f.height + Self.edge + Self.strip), display: true)
+        let frame = NSRect(x: f.minX - Self.edge, y: f.minY - Self.edge,
+                           width: f.width + Self.edge * 2, height: f.height + Self.edge + Self.strip)
+        panel.setFrame(frame, display: true)
+        shade.setFrame(frame.insetBy(dx: -MirrorShadeView.room, dy: -MirrorShadeView.room), display: true)
     }
 
     private func show() {
@@ -253,9 +271,13 @@ final class MirrorChrome: NSObject {
         if let top = (phone.screen ?? .main)?.visibleFrame.maxY, phone.frame.maxY + Self.strip > top {
             phone.setFrameOrigin(NSPoint(x: phone.frame.minX, y: top - Self.strip - phone.frame.height))
         }
-        if !panel.isVisible { phone.addChildWindow(panel, ordered: .below) }
+        if !panel.isVisible {
+            phone.addChildWindow(panel, ordered: .below)
+            phone.addChildWindow(shade, ordered: .below)
+            shade.order(.below, relativeTo: panel.windowNumber)
+        }
         place()
-        phone.hasShadow = false // the frame casts it now
+        phone.hasShadow = false // the shade is there now
         animate()
         scheduleHide()
     }
@@ -280,7 +302,6 @@ final class MirrorChrome: NSObject {
         let d = growth.value - target, c = velocity + speed * d, decay = exp(-speed * dt)
         growth.value = target + (d + c * dt) * decay
         velocity = (velocity - speed * c * dt) * decay
-        panel.invalidateShadow() // it follows the growing shape
         if abs(growth.value - target) < 0.002, abs(velocity) < 0.05 {
             growth.value = target
             settle()
@@ -290,14 +311,10 @@ final class MirrorChrome: NSObject {
     private func settle() {
         link?.invalidate(); link = nil
         velocity = 0
-        if shown {
-            DispatchQueue.main.async { [weak self] in self?.panel.invalidateShadow() } // after the last layout
-        } else {
-            phone?.hasShadow = true
-            guard panel.isVisible else { return }
-            phone?.removeChildWindow(panel)
-            panel.orderOut(nil)
-        }
+        guard !shown else { return }
+        phone?.hasShadow = true
+        guard panel.isVisible else { return }
+        for p in [panel, shade] { phone?.removeChildWindow(p); p.orderOut(nil) }
     }
 
     // MARK: pointer
@@ -330,9 +347,37 @@ private final class ChromePanel: NSPanel {
     @objc(hasKeyAppearance) private func keyAppearance() -> Bool { true }
 }
 
+/// Goes where it's put, also behind the menu bar: macOS would push it down, away from the frame.
+private final class ShadePanel: NSPanel {
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+}
+
 /// Its buttons react to the first click even though the frame never becomes the key window.
 private final class FirstMouseHostingView<V: View>: NSHostingView<V> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// As soft and dark as macOS's window shadow, only around the frame: the glass is see-through.
+private struct MirrorShadeView: View {
+    @ObservedObject var growth: MirrorChrome.Growth
+    /// Space for it around the frame.
+    static let room: CGFloat = 40
+
+    var body: some View {
+        GeometryReader { geo in
+            let g = growth.value
+            let shape = MirrorChrome.shape(CGSize(width: geo.size.width - Self.room * 2, height: geo.size.height - Self.room * 2), growth: g)
+            ZStack {
+                shape.fill(.black).shadow(color: .black.opacity(0.3), radius: 10, y: 5)
+                shape.fill(.black).blendMode(.destinationOut)
+            }
+            .padding(.top, MirrorChrome.strip * (1 - g))
+            .padding([.horizontal, .bottom], MirrorChrome.edge * (1 - g))
+            .padding(Self.room)
+            .compositingGroup()
+        }
+        .ignoresSafeArea()
+    }
 }
 
 private struct MirrorChromeView: View {
@@ -344,14 +389,8 @@ private struct MirrorChromeView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let phone = CGSize(width: geo.size.width - MirrorChrome.edge * 2,
-                               height: geo.size.height - MirrorChrome.edge - MirrorChrome.strip)
-            let radius = MirrorVideoView.cornerRadius(phone)
             let g = growth.value
-            let top = radius + (20 - radius) * g
-            let bottom = radius + MirrorChrome.edge * g // concentric with the phone's corners
-            let shape = UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: bottom,
-                                               bottomTrailingRadius: bottom, topTrailingRadius: top, style: .continuous)
+            let shape = MirrorChrome.shape(geo.size, growth: g)
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     TrafficLights(close: { window?.close() }, minimize: { window?.miniaturize(nil) })

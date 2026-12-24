@@ -33,7 +33,7 @@ final class ProtocolTests: XCTestCase {
             covered.insert(decoded.type)
         }
         XCTAssertEqual(covered, Wire.knownTypes)
-        XCTAssertEqual(Wire.knownTypes.count, 82)
+        XCTAssertEqual(Wire.knownTypes.count, 83)
     }
 
     func testUnknownTypeIgnoredAndOptionalsOmitted() throws {
@@ -81,6 +81,22 @@ final class ProtocolTests: XCTestCase {
             XCTAssertFalse(QRPairing.verify(qr["proof"] as! String, secret: Data(count: 16), transcript: transcript))
             XCTAssertEqual(QRPairing.uri(deviceId: mh.deviceId, name: mh.name, identityPub: Data(base64Encoded: mh.identityPub)!,
                                          secret: secret, addresses: ["192.168.1.20:52100", "10.0.0.5:52100"]), qr["uri"] as? String)
+        }
+    }
+
+    /// Frames come out whole and in order however the network cuts them up.
+    func testFramesFromAnyPieces() throws {
+        let bodies = [Data([1]), Data(), Data(repeating: 7, count: 70_000), Data((0..<255).map { UInt8($0) })]
+        let stream = bodies.reduce(Data()) { $0 + Framing.frame($1) }
+        for piece in [1, 3, 5, 4096, 70_004, stream.count] {
+            var buffer = FrameBuffer(), out: [Data] = []
+            var at = 0
+            while at < stream.count {
+                let end = min(at + piece, stream.count)
+                buffer.append(stream[at..<end]); at = end
+                while let body = try buffer.next(limit: Framing.maxFrame) { out.append(body) }
+            }
+            XCTAssertEqual(out, bodies, "pieces of \(piece)")
         }
     }
 

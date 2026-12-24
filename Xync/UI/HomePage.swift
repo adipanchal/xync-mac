@@ -13,6 +13,12 @@ struct HomePage: View {
     @State private var editing = false
     @AppStorage(HomeLayout.orderKey) private var order = ""
     @AppStorage(HomeLayout.hiddenKey) private var hidden = ""
+    @AppStorage(HomeLayout.automaticKey) private var automatic = false
+    /// The automatic order, worked out when Home comes into view and then left alone, so nothing moves under the pointer.
+    @State private var arranged: [HomeLayout.Section] = []
+    /// This visit's order includes the phone's texts and calls.
+    @State private var settled = false
+    @State private var outOfSight = false
 
     var body: some View {
         let s = model.state
@@ -51,15 +57,25 @@ struct HomePage: View {
             }
             return true
         }
-        .sheet(isPresented: $editing) { HomeEditor() }
+        .sheet(isPresented: $editing) { HomeEditor(arranged: arranged) }
         .onAppear(perform: loadContacts)
+        .onAppear(perform: arrange)
+        .onChange(of: automatic) { arrange() }
+        .onChange(of: loaded) { if loaded, !settled { arrange() } } // Home opened before the phone had answered
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { n in
+            guard let w = n.object as? NSWindow, w.identifier?.rawValue == "main" else { return }
+            let visible = w.occlusionState.contains(.visible)
+            if visible, outOfSight { arrange() }
+            outOfSight = !visible
+        }
         .onChange(of: model.connectedPhone?.id) { _, _ in loadContacts() }
         .hiddenWindowTitle("Home")
     }
 
     /// The chosen sections in the chosen order: the numbers across the page, the others two by two.
     @ViewBuilder private var sections: some View {
-        let shown = HomeLayout.visible(order: order, hidden: hidden)
+        let off = HomeLayout.hidden(hidden)
+        let shown = (automatic && !arranged.isEmpty ? arranged : HomeLayout.order(order)).filter { !off.contains($0) }
         let rows = HomeLayout.rows(shown)
         ForEach(rows, id: \.self) { row in
             if row.count == 2 {
@@ -90,6 +106,17 @@ struct HomePage: View {
             Button("Hide \(s.title)") { hidden = HomeLayout.setHidden(s, true, in: hidden) }
             Button("Edit Home…") { editing = true }
         }
+    }
+
+    /// The texts and calls Home shows are here.
+    private var loaded: Bool {
+        let off = HomeLayout.hidden(hidden)
+        return (off.contains(.messages) || !model.state.sms.threads.isEmpty) && (off.contains(.calls) || model.state.phoneBook.recentsLoaded)
+    }
+
+    private func arrange() {
+        settled = loaded
+        arranged = automatic ? HomeLayout.arranged(order, by: model.homeActivity.latest(model.state, nowPlaying: model.nowPlaying)) : []
     }
 
     /// The rows show contact photos, which need the contacts.
@@ -540,7 +567,7 @@ enum HomeLayout {
             case .calls: "Recent calls"
             case .nowPlaying: "Control music and videos on your phone"
             case .notifications: "What's on your phone right now"
-            case .clipboard: "Recently copied text"
+            case .clipboard: "Recently copied text and pictures"
             case .files: "Transfers and received files"
             }
         }
@@ -572,6 +599,7 @@ enum HomeLayout {
 
     static let orderKey = "homeOrder"
     static let hiddenKey = "homeHidden"
+    static let automaticKey = "homeAutomatic"
     static let standard: [Section] = [.stats, .nowPlaying, .messages, .calls, .notifications, .clipboard, .files]
 
     static func order(_ stored: String) -> [Section] {
@@ -586,9 +614,11 @@ enum HomeLayout {
 
     static func hidden(_ stored: String) -> Set<Section> { Set(stored.split(separator: ",").compactMap { Section(rawValue: String($0)) }) }
 
-    static func visible(order: String, hidden: String) -> [Section] {
-        let off = Self.hidden(hidden)
-        return Self.order(order).filter { !off.contains($0) }
+    /// Today first, then the newest activity; the user's own order decides between sections without any.
+    static func arranged(_ stored: String, by times: [HomeActivity: Date]) -> [Section] {
+        let own = Self.order(stored)
+        return own.filter { HomeActivity(rawValue: $0.rawValue) == nil }
+            + HomeActivityLog.sorted(own.compactMap { HomeActivity(rawValue: $0.rawValue) }, by: times).compactMap { Section(rawValue: $0.rawValue) }
     }
 
     static func setHidden(_ s: Section, _ on: Bool, in stored: String) -> String {
@@ -616,25 +646,40 @@ enum HomeLayout {
     }
 }
 
-/// The sheet behind "Edit Home…": a switch per section, drag to reorder (like Safari's start page options).
+/// The sheet behind "Edit Home…": a switch per section, drag to reorder (like Safari's start page options), or let Home order itself.
 private struct HomeEditor: View {
+    /// Home's order now, while it is automatic.
+    let arranged: [HomeLayout.Section]
     @Environment(\.dismiss) private var dismiss
     @AppStorage(HomeLayout.orderKey) private var order = ""
     @AppStorage(HomeLayout.hiddenKey) private var hidden = ""
+    @AppStorage(HomeLayout.automaticKey) private var automatic = false
 
     var body: some View {
-        let sections = HomeLayout.order(order)
+        let sections = automatic && !arranged.isEmpty ? arranged : HomeLayout.order(order)
         let off = HomeLayout.hidden(hidden)
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Edit Home").font(.headline)
-                Text("Choose what Home shows. Drag to change the order.").font(.callout).foregroundStyle(.secondary)
+                Text(automatic ? "Choose what Home shows." : "Choose what Home shows. Drag to change the order.")
+                    .font(.callout).foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 10)
+            .padding(.horizontal, 20).padding(.top, 18).padding(.bottom, 14)
+            Toggle(isOn: $automatic.animation(.snappy)) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Automatic Order")
+                    Text("Newest activity first, each time you open Home").font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.switch).controlSize(.small)
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.primary.opacity(0.055)))
+            .padding(.horizontal, 14).padding(.bottom, 6)
             List {
                 ForEach(sections) { s in
                     HStack(spacing: 10) {
-                        Image(systemName: "line.3.horizontal").foregroundStyle(.tertiary).help("Drag to move")
+                        if !automatic { Image(systemName: "line.3.horizontal").foregroundStyle(.tertiary).help("Drag to move") }
                         IconTile(symbol: s.symbol, color: s.color, size: 24)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(s.title)
@@ -646,18 +691,18 @@ private struct HomeEditor: View {
                     }
                     .padding(.vertical, 4)
                 }
-                .onMove { from, to in
+                .onMove(perform: automatic ? nil : { from, to in
                     var o = sections
                     o.move(fromOffsets: from, toOffset: to)
                     order = HomeLayout.encode(o)
-                }
+                })
             }
             .listStyle(.inset(alternatesRowBackgrounds: false))
             .scrollDisabled(true)
             .frame(height: CGFloat(sections.count) * 46 + 12)
             Divider()
             HStack {
-                Button("Reset") { order = ""; hidden = "" }.disabled(order.isEmpty && hidden.isEmpty)
+                Button("Reset") { order = ""; hidden = ""; automatic = false }.disabled(order.isEmpty && hidden.isEmpty && !automatic)
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
@@ -870,7 +915,7 @@ private struct MessagesSection: View {
         let sms = model.state.sms
         HomeSection(title: "Messages", action: { model.section = .messages }) {
             if sms.threads.isEmpty {
-                if sms.loadingThreads { ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.vertical, 18) }
+                if sms.loadingThreads { ProgressView().controlSize(.small).padding(.vertical, 18).frame(maxWidth: .infinity, maxHeight: .infinity) }
                 else if let e = sms.error { EmptyNote(symbol: "exclamationmark.bubble", title: "Couldn't load messages", detail: e) }
                 else if model.connectedPhone == nil { EmptyNote(symbol: "message", title: "Connect your phone to see messages") }
                 else { EmptyNote(symbol: "message", title: "No messages yet") }
@@ -944,7 +989,7 @@ private struct CallsSection: View {
         let pb = model.state.phoneBook
         HomeSection(title: "Calls", action: { model.section = .calls }) {
             if pb.recents.isEmpty {
-                if pb.loadingRecents { ProgressView().controlSize(.small).frame(maxWidth: .infinity).padding(.vertical, 18) }
+                if pb.loadingRecents { ProgressView().controlSize(.small).padding(.vertical, 18).frame(maxWidth: .infinity, maxHeight: .infinity) }
                 else if let e = pb.recentsError { EmptyNote(symbol: "phone.badge.exclamationmark", title: "Couldn't load calls", detail: e) }
                 else if model.connectedPhone == nil { EmptyNote(symbol: "phone", title: "Connect your phone to see calls") }
                 else { EmptyNote(symbol: "phone", title: "No recent calls") }
@@ -1018,7 +1063,7 @@ private struct ClipboardSection: View {
             if !s.clipboardEnabled {
                 EmptyNote(symbol: "doc.on.clipboard", title: "Shared Clipboard is off", detail: "Turn it on in Settings.")
             } else if items.isEmpty {
-                EmptyNote(symbol: "doc.on.clipboard", title: "Nothing copied yet", detail: "Text you copy on this Mac or share from your phone appears here.")
+                EmptyNote(symbol: "doc.on.clipboard", title: "Nothing copied yet", detail: "Text and pictures you copy on this Mac or share from your phone appear here.")
             } else {
                 ForEach(items) { ClipRow(item: $0, divider: $0.id != items.last?.id) }
             }
@@ -1070,6 +1115,7 @@ private struct ClipRow: View {
             HStack(spacing: 10) {
                 Image(systemName: item.fromPhone != nil ? "iphone.gen3" : "laptopcomputer")
                     .font(.system(size: 13)).foregroundStyle(.secondary).frame(width: 20)
+                if item.image != nil { Image(systemName: "photo").font(.system(size: 12)).foregroundStyle(.secondary) }
                 Text(item.preview).font(.system(size: 13)).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 6)
                 if copied {
@@ -1099,7 +1145,7 @@ private struct ClipRow: View {
     }
 
     private func copy() {
-        copyToPasteboard(item.text)
+        if let image = item.image { SystemPasteboard().write(image) } else { copyToPasteboard(item.text) }
         copied = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
     }

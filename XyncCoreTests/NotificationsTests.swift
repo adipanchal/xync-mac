@@ -127,13 +127,6 @@ final class NotificationsInteropTests: XCTestCase {
         XCTAssertNotNil(app("WhatsApp")?.iconPng)
         XCTAssertEqual(state.notifications.apps.first { $0.packageName == "com.google.android.gm" }?.muted, true) // not in the phone's list: kept
 
-        // Clear empties the recent list until an app notifies again; All Apps stays
-        feature.clearRecentApps()
-        waitUntil(3, "recent list cleared") { !state.notifications.apps.contains(where: \.recent) }
-        XCTAssertNotNil(app("WhatsApp"))
-        say(in1, #"send notif.posted text="Hello again""#)
-        waitUntil(5, "recent again") { app("WhatsApp")?.recent == true }
-
         // reply and clear from the Notifications page reach the phone as actions (fakepeer acks ok)
         feature.reply(id: "\(phoneId)|\(waKey)", text: "On my way!")
         waitUntil(5, "phone got reply") { out.contains(#"<- notif.reply"#) && out.contains("On my way!") }
@@ -156,5 +149,7 @@ final class NotificationsInteropTests: XCTestCase {
         ui.onReply?("\(phoneId)|\(waKey)", "second try")
         waitUntil(5, "failure shown") { ui.shown.contains { $0.title == "Reply not sent" } }
         XCTAssertNotNil(state.notifications.lastFailure)
+        feature.clearFailure()
+        waitUntil(3, "failure dismissed") { state.notifications.lastFailure == nil }
     }
 }

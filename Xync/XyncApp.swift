@@ -82,6 +82,8 @@ final class AppModel: ObservableObject {
     let player = PlayerFeature()
     /// What the phone is playing (§6.14); nil = nothing.
     @Published private(set) var nowPlaying: NowPlaying?
+    /// When Home's sections last had something new, for its automatic order. Not published: Home reads it when it opens.
+    private(set) var homeActivity = HomeActivityLog()
     /// `nowPlaying`'s artwork, decoded once per picture.
     @Published private(set) var nowPlayingArt: NSImage?
     let findPhone = FindPhoneFeature()
@@ -150,6 +152,7 @@ final class AppModel: ObservableObject {
                         (p?.artwork == nil) != (self.nowPlayingArt == nil) {
                         self.nowPlayingArt = p?.artwork.flatMap { NSImage(data: $0) }
                     }
+                    self.homeActivity.player(p)
                     self.nowPlaying = p
                 }
             }
@@ -187,6 +190,7 @@ final class AppModel: ObservableObject {
             photoLibrary.reset()
             contactPhotos.reset()
         }
+        homeActivity.transfers(state.transfers, s.transfers)
         state = s
         // the last phone was removed (not the empty list before the saved phones load at launch)
         if hadPhones, s.phones.isEmpty, !showSetup { showSetup = true }
@@ -369,6 +373,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 // xync://debug?fs=<path> : list a phone folder (§6.11), e.g. fs=primary/DCIM (logs counts only)
                 if let p = q.first(where: { $0.name == "fs" })?.value { m.phoneFiles.list(p) }
+                // xync://debug?speed=send|pull : one fixed test file, to or from the phone (the log has the times)
+                switch q.first(where: { $0.name == "speed" })?.value {
+                case "send": m.files.send([FileManager.default.temporaryDirectory.appendingPathComponent("xync-speed-test.bin")])
+                case "pull":
+                    let to = FileManager.default.temporaryDirectory.appendingPathComponent("xync-speed-pull")
+                    try? FileManager.default.createDirectory(at: to, withIntermediateDirectories: true)
+                    m.phoneFiles.pull("primary/Download/Xync/xync-speed-test.bin", isDir: false, to: to.appendingPathComponent("xync-speed-test.bin"))
+                default: break
+                }
                 // xync://debug?photo=12 : open the 12th photo (from 0) in the big view (Photos page must be showing)
                 if let i = q.first(where: { $0.name == "photo" })?.value.flatMap(Int.init) {
                     NotificationCenter.default.post(name: .xyncDebugPhoto, object: i)

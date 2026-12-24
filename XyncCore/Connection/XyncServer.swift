@@ -65,7 +65,7 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
     /// Called on the main queue whenever the state changes.
     public var onState: ((XyncState) -> Void)?
 
-    let queue = DispatchQueue(label: "xync.server")
+    let queue = DispatchQueue(label: "xync.server", autoreleaseFrequency: .workItem)
     private var features: [XyncFeature] = []
     private var listener: NWListener?
     private lazy var beacon = Beacon(queue: queue)

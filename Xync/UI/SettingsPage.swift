@@ -16,6 +16,7 @@ struct SettingsPage: View {
     @AppStorage(AppModel.menuBarKey) private var showInMenuBar = true
     @AppStorage(Tone.ringtoneKey) private var ringtone = ""
     @AppStorage(Tone.messageToneKey) private var messageTone = ""
+    @State private var choosingApps = false
     @AppStorage(Tone.notificationToneKey) private var notificationTone = Tone.sameAsMessage
     @StateObject private var preview = TonePreview()
     @State private var ringtones = Tone.ringtones()
@@ -53,7 +54,8 @@ struct SettingsPage: View {
                 }
                 if s.notifications.enabled {
                     LabeledContent {
-                        Button("Choose…") { model.section = .notifications }
+                        Button("Choose…") { choosingApps.toggle() }
+                            .popover(isPresented: $choosingApps, arrowEdge: .bottom) { AppChooser(mainSwitch: false).environmentObject(model) }
                     } label: {
                         RowLabel(symbol: "square.grid.2x2.fill", color: .indigo, title: "Apps",
                                  value: mutedApps == 0 ? "All on" : "\(mutedApps) off")
@@ -307,10 +309,16 @@ struct RowLabel: View {
     let color: Color
     let title: String
     var value: String? = nil
+    var beta = false
     var body: some View {
         HStack(spacing: 10) {
             IconTile(symbol: symbol, color: color, size: 22)
             Text(title)
+            if beta {
+                Text("Beta").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(Capsule().fill(Color.primary.opacity(0.1)))
+            }
             if let value { Text(value).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle) }
         }
     }

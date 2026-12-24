@@ -23,6 +23,7 @@ import hmac
 import json
 import os
 import random
+import hashlib
 import shlex
 import shutil
 import socket
@@ -893,6 +894,14 @@ class Peer:
                 self.log("  (same hash as last clipboard: ignored)")
             else:
                 self.last_clipboard = {"hash": msg["hash"], "ts": msg["ts"], "text": msg["text"]}
+        elif t == "clipboard.image":
+            if msg["offset"] == 0:
+                self.clip_parts = b""
+            self.clip_parts += payload
+            if len(self.clip_parts) == msg["size"]:
+                ok = hashlib.sha256(self.clip_parts).hexdigest() == msg["hash"]
+                self.last_clipboard = {"hash": msg["hash"], "ts": msg["ts"], "image": self.clip_parts, "mime": msg["mime"]}
+                self.log(f"  picture on the clipboard: {len(self.clip_parts)} bytes, {msg['mime']}, hash {'ok' if ok else 'WRONG'}")
         elif t == "battery":
             self.peer_view["battery"] = {"level": msg["level"], "charging": msg["charging"]}
         elif t == "dnd.state":
@@ -955,9 +964,21 @@ class Peer:
             return
         if peer_clip is None or mine["ts"] > peer_clip["ts"] or (mine["ts"] == peer_clip["ts"] and self.role == "mac"):
             self.log("  my clipboard is newer than the peer's: sending it")
+            if "image" in mine:
+                await self._clip_image(s, mine)
+                return
             msg = bp.make_msg("clipboard", text=mine["text"], hash=mine["hash"], origin=self.store.device_id)
             msg["ts"] = mine["ts"]
             await s.send(msg)
+
+    async def _clip_image(self, s: Session, clip: dict):
+        data, step = clip["image"], 256 * 1024
+        for off in range(0, len(data), step):
+            part = data[off:off + step]
+            msg = bp.make_msg("clipboard.image", hash=clip["hash"], origin=self.store.device_id, mime=clip["mime"],
+                              size=len(data), offset=off, payloadSize=len(part))
+            msg["ts"] = clip["ts"]
+            await s.send(msg, part)
 
     @staticmethod
     def access_units(data: bytes) -> list[tuple[bool, bytes]]:
@@ -1341,6 +1362,11 @@ class Peer:
             msg.setdefault("id", bp.new_id())
             msg.setdefault("ts", bp.now_ms())
             await self.send_message(msg)
+        elif cmd == "clipimage" and args:
+            data = Path(args[0]).read_bytes()
+            self.last_clipboard = {"hash": hashlib.sha256(data).hexdigest(), "ts": bp.now_ms(), "image": data,
+                                   "mime": "image/jpeg" if data[:2] == b"\xff\xd8" else "image/png"}
+            await self._clip_image(self.active, self.last_clipboard)
         elif cmd == "sendfile" and args:
             await self.files.sendfile(" ".join(args))
         elif cmd == "files":

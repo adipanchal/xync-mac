@@ -75,6 +75,29 @@ final class FilesInteropTests: XCTestCase {
         }
     }
 
+    /// Hashing a large file must not hold all of it in memory.
+    func testHashingALargeFileStaysSmall() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("xync-tests-\(UUID().uuidString)")
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let h = try FileHandle(forWritingTo: url)
+        try h.truncate(atOffset: 200 << 20)
+        try h.close()
+        func footprint() -> Int {
+            var info = task_vm_info_data_t()
+            var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+            _ = withUnsafeMutablePointer(to: &info) {
+                $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                    task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+                }
+            }
+            return Int(info.phys_footprint)
+        }
+        let before = footprint()
+        XCTAssertEqual(FilesFeature.sha256(of: url)?.count, 64)
+        XCTAssertLessThan(footprint() - before, 50 << 20)
+    }
+
     func testBoundedOffersAndRejectedTransfers() throws {
         let suite = "xync-tests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!

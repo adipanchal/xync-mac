@@ -149,7 +149,7 @@ struct DesktopModeSection: View {
             LabeledContent {
                 trailing
             } label: {
-                RowLabel(symbol: "macwindow.on.rectangle", color: .indigo, title: "Desktop Mode")
+                RowLabel(symbol: "macwindow.on.rectangle", color: .indigo, title: "Desktop Mode", beta: true)
             }
             switch mode.stage {
             case .needsTools:

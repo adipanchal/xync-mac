@@ -32,6 +32,7 @@ public protocol HasPayload { var payloadSize: Int { get } }
 extension FileChunk: HasPayload {}
 extension MirrorFrame: HasPayload {}
 extension MediaThumbs: HasPayload {}
+extension ClipboardImage: HasPayload {}
 extension Wallpaper: HasPayload {}
 extension WallpaperMac: HasPayload {}
 extension PlayerState: HasPayload {}

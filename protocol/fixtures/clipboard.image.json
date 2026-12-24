@@ -1,0 +1,11 @@
+{
+  "type": "clipboard.image",
+  "id": "00000000-0000-4000-8000-0000000001e7",
+  "ts": 1764432000160,
+  "hash": "220507ecdf4bd43d6e30638d8585e7bb0f918d8214675fd2c8fec3cb4a9bcfc9",
+  "origin": "a7f3c2d1-5b6e-4f8a-9c0d-1e2f3a4b5c6d",
+  "mime": "image/png",
+  "size": 300000,
+  "offset": 262144,
+  "payloadSize": 37856
+}

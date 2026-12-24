@@ -484,8 +484,17 @@ Direction: **P→M** phone to Mac, **M→P** Mac to phone, **both**. All message
 | Type | Dir | Fields |
 |---|---|---|
 | `clipboard` | both | `text`, `hash` (hex SHA-256 of the UTF-8 `text`), `origin` (deviceId) |
+| `clipboard.image` | both | `hash` (hex SHA-256 of the whole picture), `origin` (deviceId), `mime`: `image/png|image/jpeg`, `size`, `offset` (int bytes), `payloadSize` + bytes |
 
-* `text` ≤ 256 KiB UTF-8; larger clipboards are not synced. Only plain text is synced.
+* `text` ≤ 256 KiB UTF-8; larger clipboards are not synced. Only plain text and pictures are synced.
+  A clipboard that holds both (e.g. a copied spreadsheet cell) counts as text.
+* **Pictures** (e.g. a screenshot copied to the clipboard) are sent as PNG, or as JPEG when they were JPEG
+  already or the PNG would be too big. At most **16 MiB**; larger ones are not synced. The file is cut into
+  pieces of 256 KiB (the last one shorter), sent in order as plain messages, not queued and not acked. Every
+  piece repeats `hash`, `origin`, `mime`, `size` and the `ts` of the copy; `offset` says where it belongs. The
+  receiver starts over at `offset` 0, drops a picture whose pieces don't follow each other, and checks
+  `hash` once `size` bytes are there. A picture is a clipboard like any other for the snapshot, the
+  catch-up (§5.4) and echo prevention (§5.5). Older versions ignore this message.
 * `ts` = when the copy happened on the origin device. The receiver records its
   "last clipboard" as (`hash`, `ts`) from the message.
 * The receiver verifies `hash` against `text` and ignores the message if they differ, or if

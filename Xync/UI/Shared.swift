@@ -230,7 +230,13 @@ extension View {
                                                       tint: Color? = nil) -> some View {
         if #available(macOS 26.0, *) {
             let glass = tint.map { Glass.regular.tint($0) } ?? .regular
-            self.glassEffect(interactive ? glass.interactive() : glass, in: shape)
+            // The glass has a shadow of its own. In a panel that ends where the glass does it would be cut off square,
+            // and fill the corners.
+            if behindWindow {
+                self.glassEffect(interactive ? glass.interactive() : glass, in: shape).clipShape(shape)
+            } else {
+                self.glassEffect(interactive ? glass.interactive() : glass, in: shape)
+            }
         } else {
             self.background(shape.fill(tint ?? .clear))
                 .background(VibrantMaterial(blending: behindWindow ? .behindWindow : .withinWindow)).clipShape(shape)
@@ -344,7 +350,8 @@ struct EmptyNote: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .frame(maxWidth: .infinity).padding(.vertical, 18)
+        .padding(.vertical, 18)
+        .frame(maxWidth: .infinity, maxHeight: .infinity) // centred when the card is taller than the note
     }
 }
 

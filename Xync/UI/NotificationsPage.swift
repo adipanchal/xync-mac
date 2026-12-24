@@ -2,74 +2,71 @@ import AppKit
 import XyncCore
 import SwiftUI
 
-/// Notifications, like Notification Center: what's on the phone right now as cards, stacked by app (reply / clear from here),
-/// then the main switch and the per-app switches.
+/// What's on the phone right now, as cards stacked by app (reply / clear from here).
+/// Which apps show on this Mac is behind the toolbar button.
 struct NotificationsPage: View {
     @EnvironmentObject var model: AppModel
-    /// Apps switched on or off during this visit.
-    @State private var switched: Set<String> = []
-    @State private var showAll = false
-    @State private var search = ""
     /// Apps whose stack is open.
     @State private var open: Set<String> = []
+    @State private var choosing = false
 
     var body: some View {
         let info = model.state.notifications
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                if info.enabled { onPhone(info) }
-                settings(info)
-            }
-            .padding(.horizontal, 24).padding(.vertical, 20)
-            .frame(maxWidth: 720)
-            .frame(maxWidth: .infinity)
+        VStack(spacing: 0) {
+            problems(info)
+            if info.items.isEmpty { empty(info) } else { cards(info) }
         }
         .navigationTitle("Notifications")
+        .toolbar {
+            ToolbarItemGroup {
+                if !info.items.isEmpty {
+                    Button("Clear All") { model.notifications.dismiss(ids: info.items.map(\.id)) }
+                        .help("Clears them here and on your phone")
+                }
+                Button { choosing.toggle() } label: { Label("Choose Apps", systemImage: "slider.horizontal.3") }
+                    .help("Choose which apps show on this Mac")
+                    .popover(isPresented: $choosing, arrowEdge: .bottom) { AppChooser().environmentObject(model) }
+            }
+        }
         .onAppear { model.notifications.refreshApps() }
-        .onDisappear { switched = []; showAll = false; search = "" }
         .onChange(of: model.connectedPhone?.id) { model.notifications.refreshApps() }
     }
 
-    private func onPhone(_ info: NotificationsInfo) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                SectionHeader(title: "On Your Phone")
-                Spacer()
-                if !info.items.isEmpty {
-                    Button("Clear All") { model.notifications.dismiss(ids: info.items.map(\.id)) }
-                        .buttonStyle(.bordered).buttonBorderShape(.capsule).help("Clears them here and on your phone")
-                }
-            }
-            .padding(.leading, 4)
-            if info.items.isEmpty {
-                Group {
-                    if model.connectedPhone == nil {
-                        EmptyNote(symbol: "bell.slash", title: "Your phone isn't connected", detail: "Its notifications appear here when it is.")
-                    } else {
-                        EmptyNote(symbol: "bell", title: "No Notifications", detail: "You're all caught up.")
-                    }
-                }
-                .padding(.vertical, 10).cardSurface()
-            } else {
+    private func cards(_ info: NotificationsInfo) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
                 ForEach(AppStack.make(info.items)) { stack in
                     StackView(stack: stack, open: Binding(get: { open.contains(stack.id) },
                                                           set: { if $0 { open.insert(stack.id) } else { open.remove(stack.id) } }))
                 }
             }
+            .padding(.horizontal, 24).padding(.vertical, 20)
+            .frame(maxWidth: 720)
+            .frame(maxWidth: .infinity)
         }
     }
 
-    private func settings(_ info: NotificationsInfo) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            SectionHeader(title: "Show on This Mac").padding(.leading, 4)
+    @ViewBuilder private func empty(_ info: NotificationsInfo) -> some View {
+        if !info.enabled {
             VStack(spacing: 0) {
-                SwitchRow(title: "Phone Notifications", detail: info.enabled ? "Banners include Reply. Clearing one here also clears it on your phone."
-                                                                             : "Off. Your phone still shows its notifications as usual.",
-                          isOn: Binding(get: { info.enabled }, set: { model.notifications.setEnabled($0) })) {
-                    IconTile(symbol: "bell.badge.fill", color: .red, size: 28)
-                }
-                if info.authorized == false {
-                    RowDivider()
+                EmptyNote(symbol: "bell.slash", title: "Phone notifications are off", detail: "They still show on your phone.")
+                    .fixedSize()
+                Button("Turn On") { model.notifications.setEnabled(true) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if model.connectedPhone == nil {
+            EmptyNote(symbol: "bell.slash", title: "Your phone isn't connected", detail: "Its notifications appear here when it is.")
+        } else {
+            EmptyNote(symbol: "bell", title: "No Notifications", detail: "You're all caught up.")
+        }
+    }
+
+    /// Only there when something needs attention.
+    @ViewBuilder private func problems(_ info: NotificationsInfo) -> some View {
+        let blocked = info.enabled && info.authorized == false
+        if blocked || info.lastFailure != nil {
+            VStack(spacing: 8) {
+                if blocked {
                     HStack {
                         Label("macOS is blocking Xync's banners", systemImage: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor)
                         Spacer()
@@ -77,131 +74,115 @@ struct NotificationsPage: View {
                             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
                         }
                     }
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 14).padding(.vertical, 10).cardSurface()
                 }
                 if let f = info.lastFailure {
-                    RowDivider()
-                    Label(f, systemImage: "xmark.octagon.fill").symbolRenderingMode(.multicolor).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 8)
+                    HStack {
+                        Label(f, systemImage: "xmark.octagon.fill").symbolRenderingMode(.multicolor)
+                        Spacer()
+                        Button { model.notifications.clearFailure() } label: { Image(systemName: "xmark") }
+                            .buttonStyle(.plain).foregroundStyle(.secondary).help("Dismiss").accessibilityLabel("Dismiss")
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10).cardSurface()
                 }
             }
-            .padding(.horizontal, 14).padding(.vertical, 4)
-            .cardSurface()
-            if info.enabled { apps(info) }
+            .padding(.horizontal, 24).padding(.top, 20)
+            .frame(maxWidth: 720)
         }
-    }
-
-    /// The apps of the last 24 hours, newest first, then every app on the phone, folded away.
-    @ViewBuilder private func apps(_ info: NotificationsInfo) -> some View {
-        // One you switch off stays until you leave the page, so it can be switched back.
-        let recent = info.apps.filter { $0.recent && (!$0.muted || switched.contains($0.id)) }
-            .sorted { $0.lastNotified ?? .distantPast > $1.lastNotified ?? .distantPast }
-        HStack {
-            SectionHeader(title: "Recent Apps")
-            Spacer()
-            if !recent.isEmpty {
-                Button("Clear") { withAnimation(.snappy) { model.notifications.clearRecentApps() } }
-                    .buttonStyle(.bordered).buttonBorderShape(.capsule)
-                    .help("Empties this list. Nothing changes on your phone, and apps come back with their next notification.")
-            }
-        }
-        .padding(.leading, 4).padding(.top, 14)
-        if recent.isEmpty {
-            Text("No apps have notified you lately.")
-                .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.vertical, 16).cardSurface()
-        } else {
-            appRows(recent) { $0.muted ? "Off" : $0.lastNotified.map(lastSeen) ?? "Banners" }
-        }
-        if !info.apps.isEmpty { allApps(info) }
-    }
-
-    @ViewBuilder private func allApps(_ info: NotificationsInfo) -> some View {
-        let off = info.apps.filter(\.muted).count
-        Button { withAnimation(.snappy) { showAll.toggle() } } label: {
-            HStack(spacing: 12) {
-                IconTile(symbol: "square.grid.2x2.fill", color: .indigo, size: 28)
-                Text("All Apps").font(.system(size: 13))
-                Spacer()
-                if info.loadingApps { ProgressView().controlSize(.small) }
-                Text(off == 0 ? "\(info.apps.count)" : "\(info.apps.count) · \(off) off").foregroundStyle(.secondary).monospacedDigit()
-                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(showAll ? 90 : 0))
-            }
-            .padding(.vertical, 12).padding(.horizontal, 14).contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).cardSurface().padding(.top, 14)
-        .accessibilityLabel("All Apps, \(info.apps.count), \(off) off").accessibilityValue(showAll ? "Expanded" : "Collapsed")
-        if showAll {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search apps", text: $search).textFieldStyle(.plain)
-                if !search.isEmpty {
-                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                        .buttonStyle(.plain).accessibilityLabel("Clear search")
-                }
-            }
-            .padding(.horizontal, 12).padding(.vertical, 7)
-            .background(Capsule().fill(Color.primary.opacity(0.07)))
-            let shown = info.apps.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
-            if shown.isEmpty {
-                Text("No apps match “\(search)”.").foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.vertical, 16).cardSurface()
-            } else {
-                appRows(shown) { $0.muted ? "Off" : "Banners" }
-            }
-        }
-        Text((model.connectedPhone == nil ? "Connect your phone to see all its apps. " : "")
-             + "Turning an app off only hides it on this Mac. It still notifies on your phone.")
-            .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 14)
-    }
-
-    private func appRows(_ apps: [NotificationsInfo.App], detail: @escaping (NotificationsInfo.App) -> String) -> some View {
-        LazyVStack(spacing: 0) {
-            ForEach(apps) { app in
-                SwitchRow(title: app.name, detail: detail(app),
-                          isOn: Binding(get: { !app.muted }, set: { on in
-                              switched.insert(app.id)
-                              model.notifications.setMuted(app.packageName, !on)
-                          })) {
-                    AppIcon(name: app.name, png: app.iconPng, size: 28)
-                }
-                if app.id != apps.last?.id { RowDivider() }
-            }
-        }
-        .padding(.horizontal, 14).padding(.vertical, 4)
-        .cardSurface()
-    }
-
-    private func lastSeen(_ date: Date) -> String {
-        Date().timeIntervalSince(date) < 60 ? "Just now" : date.formatted(.relative(presentation: .named)).capitalizedFirst
     }
 }
 
-private extension String {
-    var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
-}
+// MARK: - Which apps show on this Mac
 
-private struct RowDivider: View {
-    var body: some View { Rectangle().fill(Color.primary.opacity(0.08)).frame(height: 0.5).padding(.leading, 40) }
-}
-
-private struct SwitchRow<Icon: View>: View {
-    let title: String
-    let detail: String
-    @Binding var isOn: Bool
-    @ViewBuilder var icon: Icon
+/// The main switch, then one list of the phone's apps, those that notified lately first.
+struct AppChooser: View {
+    @EnvironmentObject var model: AppModel
+    /// Settings has the main switch right above its button.
+    var mainSwitch = true
+    @State private var search = ""
+    /// The apps that are on and notified lately. Fixed while open, so rows don't move under the pointer.
+    @State private var recent: [String] = []
 
     var body: some View {
-        HStack(spacing: 12) {
-            icon
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.system(size: 13))
-                Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        let info = model.state.notifications
+        VStack(spacing: 0) {
+            if mainSwitch {
+                Toggle(isOn: Binding(get: { info.enabled }, set: { model.notifications.setEnabled($0) })) {
+                    Text("Show on This Mac").font(.headline).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .toggleStyle(.switch).controlSize(.small)
+                .padding(.horizontal, 16).padding(.vertical, 14)
             }
-            .accessibilityHidden(true) // the switch says it
-            Spacer(minLength: 12)
-            Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.small)
+            if info.enabled {
+                searchField.padding(.horizontal, 12).padding(.top, mainSwitch ? 0 : 12).padding(.bottom, 8)
+                Divider()
+                list(info).frame(height: 340)
+                if model.connectedPhone == nil {
+                    Divider()
+                    Text("Connect your phone to see all its apps.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity).padding(.vertical, 10)
+                }
+            }
         }
-        .padding(.vertical, 8)
+        .frame(width: 320)
+        .onAppear {
+            model.notifications.refreshApps()
+            recent = model.state.notifications.apps.filter { $0.recent && !$0.muted }
+                .sorted { $0.lastNotified ?? .distantPast > $1.lastNotified ?? .distantPast }.map(\.id)
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("Search apps", text: $search).textFieldStyle(.plain)
+                .multilineTextAlignment(.leading) // the Settings form would align it right
+            if !search.isEmpty {
+                Button { search = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                    .buttonStyle(.plain).accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(Capsule().fill(Color.primary.opacity(0.07)))
+    }
+
+    @ViewBuilder private func list(_ info: NotificationsInfo) -> some View {
+        let found = info.apps.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
+        if found.isEmpty {
+            if info.loadingApps { ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity) }
+            else { EmptyNote(symbol: "app.dashed", title: search.isEmpty ? "No apps yet" : "No apps match “\(search)”") }
+        } else {
+            let first = search.isEmpty ? recent.compactMap { id in found.first { $0.id == id } } : []
+            let rest = first.isEmpty ? found : found.filter { !recent.contains($0.id) }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if !first.isEmpty {
+                        caption("Recent")
+                        ForEach(first) { row($0) }
+                        if !rest.isEmpty { caption("Other Apps") }
+                    }
+                    ForEach(rest) { row($0) }
+                }
+                .padding(.horizontal, 16).padding(.vertical, 6)
+            }
+        }
+    }
+
+    private func caption(_ text: String) -> some View {
+        Text(text).font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 8).padding(.bottom, 2)
+    }
+
+    private func row(_ app: NotificationsInfo.App) -> some View {
+        Toggle(isOn: Binding(get: { !app.muted }, set: { model.notifications.setMuted(app.packageName, !$0) })) {
+            HStack(spacing: 10) {
+                AppIcon(name: app.name, png: app.iconPng, size: 24)
+                Text(app.name).font(.system(size: 13)).lineLimit(1)
+                Spacer(minLength: 8)
+            }
+        }
+        .toggleStyle(.switch).controlSize(.mini)
+        .padding(.vertical, 6)
     }
 }
 

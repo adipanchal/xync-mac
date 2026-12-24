@@ -459,6 +459,30 @@ public struct ClipboardMsg: XyncMessage {
     }
 }
 
+/// One piece of a picture on the clipboard (PROTOCOL.md §6.3).
+public struct ClipboardImage: XyncMessage {
+    public static let type = "clipboard.image"
+    public var id: String
+    public var ts: Int64
+    public var hash: String
+    public var origin: String
+    public var mime: String
+    public var size: Int
+    public var offset: Int
+    public var payloadSize: Int
+
+    public init(hash: String, origin: String, mime: String, size: Int, offset: Int, payloadSize: Int, id: String = newId(), ts: Int64 = nowMs()) {
+        self.hash = hash
+        self.origin = origin
+        self.mime = mime
+        self.size = size
+        self.offset = offset
+        self.payloadSize = payloadSize
+        self.id = id
+        self.ts = ts
+    }
+}
+
 public struct NotifPosted: XyncMessage {
     public static let type = "notif.posted"
     public var id: String
@@ -1608,6 +1632,7 @@ public let allMessageTypes: [any XyncMessage.Type] = [
     SyncSnapshot.self,
     BatteryMsg.self,
     ClipboardMsg.self,
+    ClipboardImage.self,
     NotifPosted.self,
     NotifRemoved.self,
     NotifReply.self,

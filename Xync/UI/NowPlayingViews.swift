@@ -1,7 +1,7 @@
 import XyncCore
 import SwiftUI
 
-// The phone's Now Playing (PROTOCOL.md §6.14): a player on Home and a compact one in the menu bar.
+// The phone's Now Playing (PROTOCOL.md §6.14): the player on Home, and the parts the menu bar's uses (MenuControls.swift).
 
 /// Home's "Now Playing" section.
 struct NowPlayingSection: View {
@@ -22,7 +22,6 @@ struct NowPlayingSection: View {
 
 /// Artwork, title, progress, transport buttons and volume.
 private struct NowPlayingCard: View {
-    @EnvironmentObject var model: AppModel
     let p: NowPlaying
     let art: NSImage?
 
@@ -34,11 +33,7 @@ private struct NowPlayingCard: View {
                     Text(p.title ?? "Unknown").font(.system(size: 14, weight: .semibold)).lineLimit(1)
                     if let sub = subtitle { Text(sub).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1) }
                     if let app = p.appName ?? p.app {
-                        HStack(spacing: 4) {
-                            AppIcon(name: app, png: appIcon, size: 13)
-                            Text(app).font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1)
-                        }
-                        .padding(.top, 2)
+                        Text(app).font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1).padding(.top, 2)
                     }
                 }
                 Spacer(minLength: 0)
@@ -52,11 +47,6 @@ private struct NowPlayingCard: View {
     private var subtitle: String? {
         let parts = [p.artist, p.album].compactMap { $0?.isEmpty == false ? $0 : nil }
         return parts.isEmpty ? nil : parts.joined(separator: " — ")
-    }
-
-    private var appIcon: Data? {
-        guard let pkg = p.app else { return nil }
-        return model.state.notifications.apps.first { $0.packageName == pkg }?.iconPng
     }
 }
 
@@ -86,19 +76,21 @@ struct Artwork: View {
 struct TransportButtons: View {
     @EnvironmentObject var model: AppModel
     enum Size { case large, small }
-    let p: NowPlaying
+    let p: NowPlaying? // nil = nothing playing, all greyed out
     var size: Size = .large
 
     var body: some View {
         let big = size == .large
         HStack(spacing: big ? 30 : 14) {
-            button("backward.fill", "Previous", enabled: p.can("previous"), font: big ? 17 : 13) { model.player.previous() }
-            button(p.playing ? "pause.fill" : "play.fill", p.playing ? "Pause" : "Play",
-                   enabled: p.playing ? p.can("pause") || p.can("play") : p.can("play") || p.can("pause"), font: big ? 26 : 17) { model.player.togglePlay() }
+            button("backward.fill", "Previous", enabled: can("previous"), font: big ? 17 : 13) { model.player.previous() }
+            button(p?.playing == true ? "pause.fill" : "play.fill", p?.playing == true ? "Pause" : "Play",
+                   enabled: can("play") || can("pause"), font: big ? 26 : 17) { model.player.togglePlay() }
                 .frame(width: big ? 30 : 20)
-            button("forward.fill", "Next", enabled: p.can("next"), font: big ? 17 : 13) { model.player.next() }
+            button("forward.fill", "Next", enabled: can("next"), font: big ? 17 : 13) { model.player.next() }
         }
     }
+
+    private func can(_ action: String) -> Bool { p?.can(action) ?? false }
 
     private func button(_ symbol: String, _ label: String, enabled: Bool, font: CGFloat, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -124,41 +116,29 @@ private struct PressedStyle: ButtonStyle {
     }
 }
 
-/// A thin progress bar with elapsed and remaining time; drag (or click) to seek where the app allows it.
+/// A thin progress bar with elapsed and remaining time. Display only: many phone apps ignore seeks from outside.
 struct Scrubber: View {
-    @EnvironmentObject var model: AppModel
     let p: NowPlaying
     var showTimes = true
-    @State private var dragging: Double? // 0–1 while the user drags
-    @State private var hover = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: p.playing ? 0.5 : 60)) { ctx in
             let duration = p.durationMs ?? 0
             let pos = p.position(at: ctx.date)
-            let fraction = dragging ?? (duration > 0 ? Double(pos) / Double(duration) : 0)
-            let canSeek = p.can("seek") && duration > 0
+            let fraction = duration > 0 ? Double(pos) / Double(duration) : 0
             VStack(spacing: 4) {
                 GeometryReader { geo in
-                    let h: CGFloat = hover || dragging != nil ? 6 : 4
+                    let h: CGFloat = 4
                     ZStack(alignment: .leading) {
                         Capsule().fill(Color.primary.opacity(0.12))
-                        Capsule().fill(Color.primary.opacity(dragging != nil ? 0.75 : 0.55))
+                        Capsule().fill(Color.primary.opacity(0.55))
                             .frame(width: max(h, geo.size.width * min(1, max(0, fraction))))
                     }
                     .frame(height: h)
                     .frame(maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0)
-                        .onChanged { v in if canSeek { dragging = min(1, max(0, v.location.x / max(1, geo.size.width))) } }
-                        .onEnded { _ in
-                            if let f = dragging, canSeek { model.player.seek(toMs: p.position(atFraction: f)) }
-                            dragging = nil
-                        })
-                    .animation(.easeOut(duration: 0.15), value: h)
                 }
                 .frame(height: 10)
-                .onHover { hover = canSeek && $0 }
+                .allowsHitTesting(false)
                 .opacity(duration > 0 ? 1 : 0.4)
                 if showTimes {
                     HStack {
@@ -202,26 +182,5 @@ struct VolumeSlider: View {
         .onChange(of: volume) { _, v in if !editing { value = Double(v) } }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Phone volume")
-    }
-}
-
-/// The menu bar's compact player: artwork, title and the three buttons.
-struct MenuNowPlaying: View {
-    @EnvironmentObject var model: AppModel
-    let p: NowPlaying
-
-    var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                Artwork(image: model.nowPlayingArt, size: 38)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(p.title ?? "Unknown").font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                    Text(p.artist?.isEmpty == false ? p.artist! : (p.appName ?? "")).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                TransportButtons(p: p, size: .small)
-            }
-            if (p.durationMs ?? 0) > 0 { Scrubber(p: p, showTimes: false) }
-        }
     }
 }

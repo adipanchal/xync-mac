@@ -80,7 +80,7 @@ public final class FilesFeature: XyncFeature {
     private let incoming: URL
     private weak var server: XyncServer?
     private let notifier: FileNotifier?
-    private let hashQueue = DispatchQueue(label: "xync.files.hash", qos: .utility)
+    private let hashQueue = DispatchQueue(label: "xync.files.hash", qos: .utility, autoreleaseFrequency: .workItem)
     private var outs: [String: Out] = [:]
     private var ins: [String: In] = [:]
     private var order: [String] = []
@@ -589,9 +589,13 @@ public final class FilesFeature: XyncFeature {
         defer { try? h.close() }
         var hasher = SHA256()
         do {
-            while let d = try h.read(upToCount: 1 << 20), !d.isEmpty {
-                guard verification?.isCancelled != true else { return nil }
+            // A pool for each piece: without it all of them, so the whole file, stay in memory until the end.
+            while try autoreleasepool(invoking: {
+                guard let d = try h.read(upToCount: 1 << 20), !d.isEmpty else { return false }
                 hasher.update(data: d)
+                return true
+            }) {
+                guard verification?.isCancelled != true else { return nil }
             }
         } catch { return nil }
         return Data(hasher.finalize()).hex

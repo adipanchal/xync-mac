@@ -60,6 +60,8 @@
     "battery":        { "dir": "P>M",  "fields": { "level": "int", "charging": "bool" } },
 
     "clipboard":      { "dir": "both", "fields": { "text": "string", "hash": "hex256", "origin": "uuid" } },
+    "clipboard.image": { "dir": "both", "payload": true, "fields": {
+                          "hash": "hex256", "origin": "uuid", "mime": "enum:image/png|image/jpeg", "size": "int", "offset": "int", "payloadSize": "int" } },
 
     "notif.posted":   { "dir": "P>M",  "fields": {
                           "key": "string", "packageName": "string", "appName": "string", "title": "string",
