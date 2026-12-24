@@ -936,6 +936,13 @@ class Peer:
                     self._mirror_task = asyncio.ensure_future(self._stream_mirror(s, msg.get("fps") or 30))
                 else:
                     await s.send(self._fixture("mirror.config"))
+            elif t == "mirror.drag.take":
+                chosen = [Path(f) for f in self.args.drag_file or []]
+                await s.send(bp.make_msg("mirror.drag.items", refId=msg["id"],
+                                         items=[{"name": f.name, "size": f.stat().st_size, "mime": "image/jpeg"} for f in chosen],
+                                         **({} if chosen else {"error": "not_found"})))
+                for i, f in enumerate(chosen):
+                    await self.files.sendfile(str(f), pull_id=msg["id"], rel_path=f"{i}/{f.name}")
             elif t == "mirror.stop":
                 if self._mirror_task:
                     self._mirror_task.cancel()
@@ -1439,6 +1446,7 @@ def parse_args(argv=None):
     ap.add_argument("--no-prompt", action="store_true", help="no interactive prompt (run until Ctrl-C)")
     ap.add_argument("--files-dir", help="where received files go (default <state>/files)")
     ap.add_argument("--mirror-file", help="(phone) Annex-B H.264 file streamed as mirror.frame on mirror.start (ffmpeg ... -x264-params aud=1:repeat-headers=1 -f h264)")
+    ap.add_argument("--drag-file", action="append", help="(phone) a file handed over on mirror.drag.take (repeatable)")
     ap.add_argument("--mirror-busy-once", action="store_true", help="(phone) answer the first mirror.start with busy")
     ap.add_argument("--mirror-size", default="320x640", help="(phone) WxH reported in mirror.config for --mirror-file")
     ap.add_argument("--drop-after-chunks", type=int, default=0, help="close the connection once after N file chunks (tests resume)")

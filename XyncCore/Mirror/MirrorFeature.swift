@@ -37,18 +37,33 @@ public final class MirrorFeature: XyncFeature {
     private var retriedBusy = false
     private var lastStop = Date.distantPast
 
-    public init() {}
+    private let files: FilesFeature?
+    private let dragFolder: URL
+    /// Something on the phone's screen is being dragged that the Mac could take (called on the server queue).
+    public var onPhoneDrag: ((Bool) -> Void)?
+    private var take: (id: String, done: (Result<PhoneDrag, PhoneDrag.Failure>) -> Void)?
+    private var drags: [String: PhoneDrag] = [:]
+
+    /// `files` receives items dragged off the phone's screen; without it that's off.
+    public init(files: FilesFeature? = nil,
+                dragFolder: URL = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("com.theadidev.xync.mac/Dragged", isDirectory: true)) {
+        self.files = files
+        self.dragFolder = dragFolder
+    }
 
     // Stop unattended captures even when another phone is selected.
     public var handlesAllPhones: Bool { true }
 
     public func selectionChanged() {
+        endDrags()
         if let phone = deviceId { sendStop("closed", to: phone) }
         finish(.idle)
     }
 
     public func disconnected(_ phone: String) {
         guard deviceId == phone else { return }
+        endDrags()
         finish(.ended("Connection lost"))
     }
 
@@ -62,6 +77,13 @@ public final class MirrorFeature: XyncFeature {
     public func attach(to server: XyncServer) {
         self.server = server
         decoder.onError = { [weak self] in self?.server?.queue.async { self?.requestKeyframe() } }
+        files?.addPullHandler(.init(destination: { [weak self] id, relPath in self?.drags[id]?.destination(relPath) },
+                                    finished: { [weak self] id, saved in
+                                        guard let self, let drag = self.drags[id] else { return }
+                                        drag.finished(saved)
+                                        if drag.isSettled { self.drags[id] = nil }
+                                    }))
+        cleanDragFolder()
     }
 
     // MARK: UI (any thread)
@@ -96,6 +118,81 @@ public final class MirrorFeature: XyncFeature {
     /// Live touch (PROTOCOL.md §6.9): "down" | "move" | "up".
     public func touch(_ action: String, x: Double, y: Double) { input(InputTouch(action: action, x: x, y: y)) }
 
+    /// Types into the phone's text field; long text goes in pieces.
+    public func type(_ text: String) {
+        var rest = Substring(text)
+        while !rest.isEmpty {
+            var end = rest.startIndex, count = 0
+            while end < rest.endIndex, count + rest[end].utf16.count <= 10_000 || count == 0 { // the phone counts UTF-16
+                count += rest[end].utf16.count
+                end = rest.index(after: end)
+            }
+            input(InputText(text: String(rest[..<end])))
+            rest = rest[end...]
+        }
+    }
+
+    /// Enter, erase, arrows…: `action` and `by` as in PROTOCOL.md §6.9.
+    public func edit(_ action: String, by: String? = nil, shift: Bool = false) {
+        input(InputEdit(action: action, by: by, shift: shift ? true : nil))
+    }
+
+    // MARK: dragging items off the phone's screen
+
+    /// The pointer left the window with an item: the phone lets go of it and sends it. `done` is called once, on any thread.
+    public func takeDrag(_ done: @escaping (Result<PhoneDrag, PhoneDrag.Failure>) -> Void) {
+        server?.forSelection(otherwise: { done(.failure(.nothing)) }) { [self] in
+            guard files != nil, take == nil, info.status == .streaming, info.canControl, let d = deviceId, let server else { done(.failure(.nothing)); return }
+            let m = MirrorDragTake()
+            take = (m.id, done)
+            server.send(m, to: d)
+            server.queue.asyncAfter(deadline: .now() + 4) { [weak self] in
+                guard let self, self.take?.id == m.id else { return }
+                self.take = nil
+                done(.failure(.nothing))
+            }
+        }
+    }
+
+    /// Dropped nowhere: stop copying.
+    public func cancelDrag(_ drag: PhoneDrag) {
+        server?.queue.async { [self] in
+            guard drags.removeValue(forKey: drag.id) != nil else { return }
+            files?.cancelPull(drag.id)
+            drag.failAll()
+        }
+    }
+
+    private func received(_ m: MirrorDragItems) {
+        guard let t = take, t.id == m.refId else { return }
+        take = nil
+        guard !m.items.isEmpty, m.items.count <= 100 else {
+            Log.write("mirror: nothing to take from the phone (\(m.error ?? "empty"))")
+            t.done(.failure(m.error == "permission_denied" ? .notReadable : .nothing))
+            return
+        }
+        let drag = PhoneDrag(id: m.refId, items: m.items, directory: dragFolder.appendingPathComponent(UUID().uuidString, isDirectory: true))
+        drags[m.refId] = drag
+        Log.write("mirror: taking \(m.items.count) dragged item(s), \(drag.totalSize) bytes")
+        t.done(.success(drag))
+    }
+
+    private func endDrags() {
+        let open = drags.values
+        drags = [:]
+        open.forEach { $0.failAll() }
+        if let t = take { take = nil; t.done(.failure(.nothing)) }
+    }
+
+    /// Apps may still read a dropped file a while after the drop, so copies stay for a day.
+    private func cleanDragFolder() {
+        let fm = FileManager.default
+        for url in (try? fm.contentsOfDirectory(at: dragFolder, includingPropertiesForKeys: [.creationDateKey])) ?? [] {
+            let made = (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
+            if Date().timeIntervalSince(made) > 24 * 3600 { try? fm.removeItem(at: url) }
+        }
+    }
+
     private func input(_ m: any XyncMessage) {
         server?.forSelection { [self] in
             guard info.status == .streaming, info.canControl, let d = deviceId else { return }
@@ -106,6 +203,8 @@ public final class MirrorFeature: XyncFeature {
     // MARK: phone -> Mac
 
     public func handle(_ message: any XyncMessage, payload: Data, from deviceId: String) -> FeatureResult {
+        // may arrive just after the window was closed
+        if let m = message as? MirrorDragItems { received(m); return .handled(nil) }
         guard deviceId == self.deviceId, info.status == .streaming || info.status == .requesting else {
             if message is MirrorFrame, Date().timeIntervalSince(lastStop) > 2 { sendStop("closed", to: deviceId) }
             return .notMine
@@ -123,6 +222,8 @@ public final class MirrorFeature: XyncFeature {
         case let f as MirrorFrame:
             guard info.status == .streaming, info.width > 0 else { return .handled(nil) }
             decoder.decode(annexB: payload, ptsUs: f.ptsUs)
+        case let d as MirrorDrag:
+            onPhoneDrag?(d.active)
         case let s as MirrorStop:
             lastStop = Date()
             finish(.ended(s.reason == "user_stopped" ? "Stopped on the phone" : s.reason == "disconnected" ? "Connection lost" : "Mirroring stopped"))

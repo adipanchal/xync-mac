@@ -1,0 +1,18 @@
+{
+  "type": "mirror.drag.items",
+  "id": "00000000-0000-4000-8000-0000000001e5",
+  "ts": 1764432001129,
+  "refId": "00000000-0000-4000-8000-0000000001e4",
+  "items": [
+    {
+      "name": "IMG_20261224_101500.jpg",
+      "size": 3456789,
+      "mime": "image/jpeg"
+    },
+    {
+      "name": "Invoice.pdf",
+      "size": 88123,
+      "mime": "application/pdf"
+    }
+  ]
+}

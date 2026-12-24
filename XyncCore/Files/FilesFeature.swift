@@ -238,6 +238,11 @@ public final class FilesFeature: XyncFeature {
         }
     }
 
+    /// Stop everything still coming in for a pull. On the server queue.
+    func cancelPull(_ pullId: String) {
+        for i in ins.values where i.pullId == pullId && !info(i).finished { cancel(i.fileId) }
+    }
+
     private func pump(_ o: Out) {
         guard let server else { return }
         while o.state == .active, o.accepted, o.inflight.count < Self.window, o.next < o.size {

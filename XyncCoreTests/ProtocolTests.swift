@@ -33,7 +33,7 @@ final class ProtocolTests: XCTestCase {
             covered.insert(decoded.type)
         }
         XCTAssertEqual(covered, Wire.knownTypes)
-        XCTAssertEqual(Wire.knownTypes.count, 77)
+        XCTAssertEqual(Wire.knownTypes.count, 82)
     }
 
     func testUnknownTypeIgnoredAndOptionalsOmitted() throws {

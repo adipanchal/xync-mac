@@ -111,7 +111,7 @@ public struct Policy: Equatable {
         case "file.chunk": return Policy(ack: true, queue: false, ttlMs: nil, dedupe: false)
         case "mirror.start": return Policy(ack: true, queue: false, ttlMs: 60_000, dedupe: true)
         case "player.control", "phone.ring": return Policy(ack: true, queue: false, ttlMs: 10_000, dedupe: true)
-        case "mirror.frame", "input.tap", "input.swipe", "input.key", "input.touch", "ping", "pong":
+        case "mirror.frame", "input.tap", "input.swipe", "input.key", "input.touch", "input.text", "input.edit", "ping", "pong":
             return Policy(ack: false, queue: false, ttlMs: nil, dedupe: false)
         default: return Policy(ack: false, queue: false, ttlMs: nil, dedupe: true)
         }

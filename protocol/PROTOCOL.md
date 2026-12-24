@@ -704,13 +704,22 @@ sender continues from that offset. On `file.accept`, the sender drops its in-fli
 | `input.swipe` | M→P | `x1`, `y1`, `x2`, `y2`, `durationMs` |
 | `input.key` | M→P | `key`: `back|home|recents` |
 | `input.touch` | M→P | `action`: `down|move|up`, `x`, `y` (one finger, live) |
+| `input.text` | M→P | `text` (typed or pasted on the Mac, inserted at the cursor; ≤ 10,000 characters) |
+| `input.edit` | M→P | `action`: `enter|tab|backspace|delete|left|right|up|down|select_all|copy|cut|undo|redo`, `by?`: `word|line`, `shift?`: bool |
+| `mirror.drag` | P→M | `active`: bool (an item is being dragged on the phone's screen / no longer) |
+| `mirror.drag.take` | M→P | — (the pointer left the Mac's window: hand the dragged item over) |
+| `mirror.drag.items` | P→M | `refId`, `items`: [DragItem], `error?`: `not_found|permission_denied|failed` |
+
+**DragItem**: `name`, `size` (int64), `mime`.
 
 * **Start:** the phone must ask the user (Android shows its screen-capture consent every
   session). It acks `mirror.start` once frames flow, `ok:false, error:"rejected"` if the user
   declines, `busy` if it is already mirroring (the Mac then sends `mirror.stop` and tries once more:
   it may be a session from before a reconnect). Android 14+: capture runs in a foreground
   service of type `mediaProjection`. The user taps the request notification to launch
-  Android's capture prompt. Stop, disconnect, a change of pairing or a 60-second
+  Android's capture prompt. After the optional one-time grant
+  `adb shell appops set com.theadidev.xync PROJECT_MEDIA allow` the phone starts without
+  asking (it falls back to the notification if it can't). Stop, disconnect, a change of pairing or a 60-second
   timeout invalidates the pending approval. Each callback must match the live request.
   With remote control set to Off, the phone advertises view-only access and ignores
   all input even if Accessibility remains bound.
@@ -747,6 +756,20 @@ sender continues from that offset. On `file.accept`, the sender drops its in-fli
   i.e. to the screen in its current orientation. Android injects them with
   `AccessibilityService.dispatchGesture` (tap = 50 ms stroke) and `performGlobalAction`.
   A long press = `input.swipe` with the same start and end and `durationMs` ≥ 500.
+* **Typing:** `input.text` and `input.edit` go to the text field that has the cursor, and do nothing
+  when there is none. Android 13+: the accessibility service acts as an input method
+  (`flagInputMethodEditor`); older phones ignore both. `by` widens `backspace`, `delete` and the
+  arrows to a word or a line (`up`/`down` by line = start/end of the text); `shift` extends the
+  selection (and makes `enter` a new line). `enter` runs the field's action (Search, Send, …) when it has
+  one, otherwise inserts a new line. The phone hides its on-screen keyboard from the first
+  key until mirroring ends. `copy`/`cut` also send the text as `clipboard` (§6.3) if clipboard sync is on.
+  The Mac pastes by sending its clipboard as `input.text`. Text is never logged on either side.
+* **Dragging out:** while the Mac's finger holds an item that an app lets other apps have (Android's global
+  drag and drop: Gallery, My Files, …), the phone sends `mirror.drag {active:true}`. When the pointer
+  leaves the Mac's window, the Mac sends `mirror.drag.take` and no more `input.touch` for that finger. The
+  phone drops the item onto itself, lifts the finger, answers with `mirror.drag.items` (always exactly
+  one, within 3 s) and then sends each file as a normal transfer (§6.5) with `pullId` = the
+  `mirror.drag.take` id and `relPath` = `"<index>/<name>"`, index into `items`. Items it can't read are left out.
 * The sender SHOULD send control messages before queued `mirror.frame`s, so video never delays acks or input.
 
 ### 6.10 Contacts

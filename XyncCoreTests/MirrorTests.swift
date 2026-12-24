@@ -95,8 +95,18 @@ final class MirrorInteropTests: XCTestCase {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: tmp) }
 
-        let mirror = MirrorFeature()
+        // two dragged files with the same name
+        let photos = try (0..<2).map { i in
+            let dir = tmp.appendingPathComponent("photos\(i)")
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let f = dir.appendingPathComponent("beach.jpg")
+            try Data(repeating: UInt8(i + 1), count: 300_000 + i).write(to: f)
+            return f
+        }
+        let files = FilesFeature(directory: tmp.appendingPathComponent("downloads"))
+        let mirror = MirrorFeature(files: files, dragFolder: tmp.appendingPathComponent("dragged"))
         let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        server.register(files)
         server.register(mirror)
         var state = XyncState()
         server.onState = { state = $0 }
@@ -110,7 +120,8 @@ final class MirrorInteropTests: XCTestCase {
         p.currentDirectoryURL = ProtocolTests.root
         p.arguments = ["tools/fakepeer.py", "--as", "phone", "--auto-confirm", "--no-beacon", "--no-bonjour",
                        "--connect", "127.0.0.1:\(state.port!)", "--state", tmp.path,
-                       "--mirror-file", H264DecoderTests.video.path, "--mirror-size", "320x640", "--mirror-busy-once"]
+                       "--mirror-file", H264DecoderTests.video.path, "--mirror-size", "320x640", "--mirror-busy-once",
+                       "--drag-file", photos[0].path, "--drag-file", photos[1].path]
         p.standardOutput = o; p.standardError = o; p.standardInput = i
         o.fileHandleForReading.readabilityHandler = { [weak self] h in
             let s = String(decoding: h.availableData, as: UTF8.self)
@@ -152,6 +163,38 @@ final class MirrorInteropTests: XCTestCase {
             received("input.touch", #""action": "down""#, #""y": 0.8"#) && received("input.touch", #""action": "move""#)
                 && received("input.touch", #""action": "up""#, #""y": 0.2"#)
         }
+
+        // typing: in order, long text in pieces that never split a character
+        mirror.type("Kem cho?")
+        mirror.edit("backspace", by: "word")
+        mirror.edit("left", shift: true)
+        waitUntil(5, "typing reached the phone") {
+            received("input.text", #""text": "Kem cho?""#) && received("input.edit", #""action": "backspace""#, #""by": "word""#)
+                && received("input.edit", #""action": "left""#, #""shift": true"#)
+        }
+        let texts = { self.out.split(separator: "\n").filter { $0.contains("<- input.text ") }.count }
+        let typed = texts()
+        mirror.type(String(repeating: "👨‍👩‍👧", count: 2_000)) // 8 UTF-16 units each
+        waitUntil(5, "long text in two pieces") { texts() == typed + 2 }
+
+        // an item dragged off the phone's screen
+        var dragging = false
+        mirror.onPhoneDrag = { dragging = $0 }
+        say("send mirror.drag active=true")
+        waitUntil(5, "told about the drag") { dragging }
+        var taken: PhoneDrag?
+        mirror.takeDrag { r in DispatchQueue.main.async { taken = try? r.get() } }
+        waitUntil(5, "items announced") { taken != nil }
+        XCTAssertEqual(taken?.items.map(\.name), ["beach.jpg", "beach.jpg"])
+        var saved: [Int: URL] = [:]
+        for i in 0..<2 { taken?.whenReady(i) { r in DispatchQueue.main.async { saved[i] = try? r.get() } } }
+        waitUntil(10, "both files here") { saved.count == 2 }
+        for i in 0..<2 {
+            XCTAssertEqual(saved[i]?.lastPathComponent, "beach.jpg")
+            XCTAssertEqual(try saved[i].map { try Data(contentsOf: $0) }, try Data(contentsOf: photos[i]))
+            XCTAssertEqual(taken?.wait(i, timeout: 0.1), saved[i])
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: files.directory.appendingPathComponent("beach.jpg").path))
 
         // the phone user stops sharing
         say("send mirror.stop reason=user_stopped")

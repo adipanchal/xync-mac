@@ -33,7 +33,8 @@
       "width": "int", "height": "int", "albumId": "string", "durationMs?": "int"
     },
     "MediaAlbum": { "albumId": "string", "name": "string", "count": "int", "coverId": "string" },
-    "MediaThumb": { "mediaId": "string", "length": "int" }
+    "MediaThumb": { "mediaId": "string", "length": "int" },
+    "DragItem": { "name": "string", "size": "int", "mime": "string" }
   },
   "messages": {
     "hello.commit":   { "dir": "P>M",  "phase": "handshake", "fields": { "commit": "b64" } },
@@ -147,6 +148,13 @@
     "input.tap":      { "dir": "M>P",  "dedupe": false, "fields": { "x": "number", "y": "number" } },
     "input.swipe":    { "dir": "M>P",  "dedupe": false, "fields": { "x1": "number", "y1": "number", "x2": "number", "y2": "number", "durationMs": "int" } },
     "input.key":      { "dir": "M>P",  "dedupe": false, "fields": { "key": "enum:back|home|recents" } },
-    "input.touch":    { "dir": "M>P",  "dedupe": false, "fields": { "action": "enum:down|move|up", "x": "number", "y": "number" } }
+    "input.touch":    { "dir": "M>P",  "dedupe": false, "fields": { "action": "enum:down|move|up", "x": "number", "y": "number" } },
+    "input.text":     { "dir": "M>P",  "dedupe": false, "fields": { "text": "string" } },
+    "input.edit":     { "dir": "M>P",  "dedupe": false, "fields": {
+                          "action": "enum:enter|tab|backspace|delete|left|right|up|down|select_all|copy|cut|undo|redo",
+                          "by?": "enum:word|line", "shift?": "bool" } },
+    "mirror.drag":    { "dir": "P>M",  "fields": { "active": "bool" } },
+    "mirror.drag.take":  { "dir": "M>P", "fields": {} },
+    "mirror.drag.items": { "dir": "P>M", "fields": { "refId": "uuid", "items": "array<DragItem>", "error?": "string" } }
   }
 }

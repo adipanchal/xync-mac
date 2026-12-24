@@ -71,7 +71,7 @@ final class AppModel: ObservableObject {
     lazy var phoneFiles = PhoneFilesFeature(files: files)
     lazy var photos = PhotosFeature(files: files)
     let photoLibrary = PhotosModel()
-    let mirror = MirrorFeature()
+    lazy var mirror = MirrorFeature(files: files)
     let wallpaper = WallpaperFeature(macImage: DesktopPicture.current)
     /// The phone's home-screen wallpaper and screen shape (§6.13), for the phone frame on Home.
     @Published private(set) var phoneWallpaper: NSImage?
@@ -259,7 +259,7 @@ final class AppModel: ObservableObject {
         openMainWindow(.messages)
     }
 
-    func openMirror() { mirrorWindow.open(phoneName: connectedPhone?.name ?? "Phone") }
+    func openMirror() { mirrorWindow.open(phoneName: connectedPhone?.name ?? "Phone", screen: phoneScreen, wallpaper: phoneWallpaper) }
 
     /// The window with the "Activate Xync" sheet, `key` typed in.
     func showLicenseSheet(key: String = "") {
@@ -386,6 +386,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if let t = q.first(where: { $0.name == "tap" })?.value?.split(separator: ","), t.count == 2,
                    let x = Double(t[0]), let y = Double(t[1]) { m.mirror.tap(x: x, y: y) }
+                // xync://debug?type=hello · xync://debug?edit=backspace,word : the Mac's keyboard
+                if let t = q.first(where: { $0.name == "type" })?.value { m.mirror.type(t) }
+                if let e = q.first(where: { $0.name == "edit" })?.value?.split(separator: ",").map(String.init), let action = e.first {
+                    m.mirror.edit(action, by: e.dropFirst().first { $0 != "shift" }, shift: e.contains("shift"))
+                }
+                // xync://debug?dragout=x,y,seconds : hold what's there, drag it off the phone and log what arrives
+                if let d = q.first(where: { $0.name == "dragout" })?.value?.split(separator: ",").compactMap({ Double($0) }), d.count >= 2 {
+                    let hold = d.count > 2 ? d[2] : 0.9
+                    m.mirror.touch("down", x: d[0], y: d[1])
+                    for i in 1...30 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + hold + 0.02 * Double(i)) {
+                            m.mirror.touch("move", x: d[0] + (0.95 - d[0]) * Double(i) / 30, y: d[1])
+                        }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + hold + 0.9) {
+                        let asked = Date()
+                        m.mirror.takeDrag { r in
+                            Log.write("debug: dragout \(Int(Date().timeIntervalSince(asked) * 1000)) ms: \(r.map { "\($0.items.count) item(s)" })")
+                            guard let drag = try? r.get() else { m.mirror.touch("up", x: 0.95, y: d[1]); return }
+                            for i in drag.items.indices {
+                                drag.whenReady(i) { Log.write("debug: item \(i) after \(Int(Date().timeIntervalSince(asked) * 1000)) ms: \($0.map { (try? Data(contentsOf: $0).count) ?? -1 })") }
+                            }
+                        }
+                    }
+                }
                 // xync://debug?drag=x1,y1,x2,y2 : a live finger drag over 300 ms
                 if let d = q.first(where: { $0.name == "drag" })?.value?.split(separator: ",").compactMap({ Double($0) }), d.count == 4 {
                     m.mirror.touch("down", x: d[0], y: d[1])

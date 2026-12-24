@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import QuartzCore
 import XyncCore
 import SwiftUI
 
@@ -26,33 +27,43 @@ private final class PendingVideoFrame: @unchecked Sendable {
 }
 
 /// The phone's screen floating on the desktop, like iPhone Mirroring: no title bar, rounded corners,
-/// resizable (aspect kept), mouse/keys → phone input. Its buttons are in a bar that appears above it
-/// when the pointer nears the top.
+/// resizable (aspect kept), mouse and keyboard → phone (MirrorInput.swift). With the pointer on the phone's status bar, a glass frame
+/// with the window buttons grows out around it.
 @MainActor
 final class MirrorWindowController: NSObject, NSWindowDelegate {
     private let feature: MirrorFeature
     private var window: NSWindow?
-    private var bar: MirrorBar?
+    private var frame: MirrorChrome?
     private let video = MirrorVideoView()
     private let pending = PendingVideoFrame()
     private var status: MirrorInfo.Status = .idle
-    private let overlay = NSHostingView(rootView: MirrorOverlay(info: MirrorInfo(), phone: ""))
+    private let overlay = ClickThroughHostingView(rootView: MirrorOverlay())
+    private var info = MirrorInfo()
+    private var name = ""
+    private var backdrop: MirrorBackdrop?
+    /// The first picture of this session is on screen.
+    private var live = false
     private var lastSize = CGSize.zero
 
     init(feature: MirrorFeature) {
         self.feature = feature
         super.init()
         video.feature = feature
+        feature.onPhoneDrag = { [weak self] on in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.video.dragOut.phoneHasItem = on } }
+        }
         feature.onFrame = { [weak self, pending] buffer in
             guard pending.offer(buffer) else { return }
             DispatchQueue.main.async {
                 guard let frame = pending.take(), let self, self.status == .streaming else { return }
                 self.video.show(frame)
+                if !self.live { self.live = true; self.refreshOverlay() }
             }
         }
     }
 
-    func open(phoneName: String) {
+    /// `screen`, `wallpaper`: the phone's, if known (§6.13), for the right shape and backdrop while connecting.
+    func open(phoneName: String, screen: CGSize?, wallpaper: NSImage?) {
         if window == nil {
             let w = MirrorWindow(contentRect: NSRect(x: 0, y: 0, width: 314, height: 680),
                                  styleMask: [.borderless, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
@@ -63,33 +74,33 @@ final class MirrorWindowController: NSObject, NSWindowDelegate {
             w.hasShadow = true
             w.collectionBehavior = [.fullScreenNone, .managed]
             w.minSize = NSSize(width: 200, height: 200)
-            let content = NSView()
-            video.translatesAutoresizingMaskIntoConstraints = false
-            overlay.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(video)
-            content.addSubview(overlay)
-            NSLayoutConstraint.activate([
-                video.leadingAnchor.constraint(equalTo: content.leadingAnchor), video.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                video.topAnchor.constraint(equalTo: content.topAnchor), video.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-                overlay.centerXAnchor.constraint(equalTo: content.centerXAnchor), overlay.centerYAnchor.constraint(equalTo: content.centerYAnchor),
-                overlay.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor, constant: -24),
-            ])
-            w.contentView = content
+            overlay.sizingOptions = [] // the window decides the size
+            overlay.frame = video.bounds
+            overlay.autoresizingMask = [.width, .height]
+            video.addSubview(overlay) // inside the video view, which clips it to the phone's corners
+            w.contentView = video
             w.center()
             if let top = (w.screen ?? .main)?.visibleFrame.maxY {
-                w.setFrameOrigin(NSPoint(x: w.frame.minX, y: min(w.frame.minY, top - MirrorBar.height - 16 - w.frame.height)))
+                w.setFrameOrigin(NSPoint(x: w.frame.minX, y: min(w.frame.minY, top - MirrorChrome.strip - 8 - w.frame.height)))
             }
             window = w
-            let b = MirrorBar(feature: feature, phone: w)
-            video.onPointerNearTop = { [weak b] near in b?.pointer(nearTop: near) }
-            bar = b
+            let f = MirrorChrome(feature: feature, phone: w)
+            video.onPointerNearTop = { [weak f] near in f?.pointer(nearTop: near) }
+            frame = f
         }
         window?.title = phoneName
+        name = phoneName
+        if backdrop?.image !== wallpaper || backdrop == nil { backdrop = MirrorBackdrop(image: wallpaper) }
+        if status != .streaming, let screen, screen.width > 0, screen.height > 0 { fit(screen, maxHeight: nil, animate: false) }
+        refreshOverlay()
         NSApp.activate()
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(video)
-        bar?.flash()
         feature.start()
+    }
+
+    private func refreshOverlay() {
+        overlay.rootView = MirrorOverlay(info: info, phone: name, backdrop: backdrop, live: live)
     }
 
     /// `screen`: the phone's real size in pixels, if known (§6.13).
@@ -101,28 +112,35 @@ final class MirrorWindowController: NSObject, NSWindowDelegate {
                 pending.take()
                 video.clear()
                 lastSize = .zero
+                live = false
             }
             if status == .idle, window.isVisible || window.isMiniaturized {
                 window.close()
                 return
             }
         }
-        overlay.rootView = MirrorOverlay(info: info, phone: phoneName)
+        self.info = info
+        name = phoneName
+        refreshOverlay()
         // nothing to watch: keep the close button in sight
-        if case .ended = info.status { bar?.pinned = window.isVisible } else { bar?.pinned = info.status == .requesting && window.isVisible }
+        if case .ended = info.status { frame?.pinned = window.isVisible } else { frame?.pinned = false }
         let size = Self.shape(info, screen: screen)
         if info.width > 0, size != lastSize {
             lastSize = size
-            window.contentAspectRatio = lastSize
-            // fit 80% of the screen height, keep aspect; the top centre stays put
-            let maxH = ((window.screen ?? .main)?.visibleFrame.height ?? 900) * 0.8
-            let h = min(maxH, CGFloat(info.height), ((window.screen ?? .main)?.visibleFrame.width ?? 1400) * 0.8 * size.height / size.width)
-            let w = h * lastSize.width / lastSize.height
-            let f = window.frame
-            let visible = (window.screen ?? .main)?.visibleFrame ?? f
-            let top = max(min(f.maxY, visible.maxY - MirrorBar.height - 16), visible.minY + h) // room for the bar above
-            window.setFrame(NSRect(x: f.midX - w / 2, y: top - h, width: w, height: h), display: true, animate: true)
+            fit(size, maxHeight: CGFloat(info.height), animate: true)
         }
+    }
+
+    /// Gives the window the phone's shape at up to 80% of the screen; the top centre stays put.
+    private func fit(_ size: CGSize, maxHeight: CGFloat?, animate: Bool) {
+        guard let window else { return }
+        window.contentAspectRatio = size
+        let f = window.frame
+        let visible = (window.screen ?? .main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1400, height: 900)
+        let h = min(visible.height * 0.8, maxHeight ?? .greatestFiniteMagnitude, visible.width * 0.8 * size.height / size.width)
+        let w = h * size.width / size.height
+        let top = max(min(f.maxY, visible.maxY - MirrorChrome.strip - 8), visible.minY + h) // room for the frame above
+        window.setFrame(NSRect(x: f.midX - w / 2, y: top - h, width: w, height: h), display: true, animate: animate)
     }
 
     /// The encoded size is rounded to multiples of 16 (§6.9), which leaves thin black bars in the video. Giving
@@ -138,21 +156,27 @@ final class MirrorWindowController: NSObject, NSWindowDelegate {
 
     func windowDidResize(_ notification: Notification) {
         window?.invalidateShadow() // it follows the rounded corners
-        bar?.place()
+        frame?.place()
     }
 
-    func windowDidMove(_ notification: Notification) { bar?.place() }
-    func windowWillMiniaturize(_ notification: Notification) { bar?.hide() }
+    func windowDidMove(_ notification: Notification) { frame?.place() }
+    func windowWillMiniaturize(_ notification: Notification) { frame?.hide() }
 
     func windowWillClose(_ notification: Notification) {
-        bar?.pinned = false
-        bar?.hide()
+        frame?.pinned = false
+        frame?.hide()
         feature.stop()
         status = .idle
         pending.take()
         video.clear()
         lastSize = .zero
+        live = false
     }
+}
+
+/// Lets every click through to the video below.
+private final class ClickThroughHostingView<V: View>: NSHostingView<V> {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 /// Borderless windows refuse keys and ⌘W by default.
@@ -163,23 +187,36 @@ private final class MirrorWindow: NSWindow {
     override func performMiniaturize(_ sender: Any?) { miniaturize(sender) }
 }
 
-/// The floating bar with the window buttons and Back / Home / Recents. A child window, so it moves with the phone.
+/// The glass frame around the phone, like iPhone Mirroring's: window buttons and Back / Home / Recents in a strip
+/// on top, a thin edge on the other sides. A child window behind the phone, so the phone never moves or resizes;
+/// it springs out from behind the phone and back.
 @MainActor
-final class MirrorBar {
-    static let height: CGFloat = 40
+final class MirrorChrome: NSObject {
+    /// Height of the strip above the phone, and the width of the other edges.
+    static let strip: CGFloat = 38
+    static let edge: CGFloat = 7
+
+    /// 0 = tucked away behind the phone, 1 = fully out.
+    final class Growth: ObservableObject { @Published var value: CGFloat = 0 }
+
     private let panel: NSPanel
     private weak var phone: NSWindow?
+    private let growth = Growth()
+    private var velocity: CGFloat = 0
+    private var link: CADisplayLink?
+    private var lastTick: CFTimeInterval = 0
     private var hideWork: DispatchWorkItem?
-    private var hovered = false
-    /// Stay visible, e.g. while waiting for the phone.
+    private var shown = false
+    /// Stay visible, e.g. when mirroring has ended and there's only the close button left to use.
     var pinned = false {
-        didSet { if pinned != oldValue { if pinned { show() } else { scheduleHide(after: 3) } } }
+        didSet { if pinned != oldValue { if pinned { show() } else { scheduleHide() } } }
     }
 
     init(feature: MirrorFeature, phone: NSWindow) {
         self.phone = phone
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: Self.height),
-                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        panel = ChromePanel(contentRect: NSRect(x: 0, y: 0, width: 328, height: 725),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        super.init()
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -187,127 +224,330 @@ final class MirrorBar {
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.isExcludedFromWindowsMenu = true
-        panel.contentView = FirstMouseHostingView(rootView: MirrorBarView(
-            feature: feature, window: phone, onHover: { [weak self] in self?.hover($0) }))
+        panel.animationBehavior = .none
+        panel.contentView = FirstMouseHostingView(rootView: MirrorChromeView(
+            growth: growth, feature: feature, window: phone, onHover: { [weak self] in self?.pointer(nearTop: $0) }))
     }
 
-    func pointer(nearTop near: Bool) { if near { show() } else { scheduleHide(after: 0.6) } }
+    func pointer(nearTop near: Bool) { if near { show() } else { scheduleHide() } }
 
-    /// Show briefly, so people find it.
-    func flash() { show(); scheduleHide(after: 3) }
-
+    /// At once, for closing and minimizing.
     func hide() {
         hideWork?.cancel(); hideWork = nil
-        hovered = false
-        guard panel.isVisible else { return }
-        phone?.removeChildWindow(panel)
-        panel.orderOut(nil)
+        shown = false
+        growth.value = 0
+        settle()
     }
 
-    /// Above the phone, or over its top edge when there's no room below the menu bar.
     func place() {
-        guard let phone else { return }
+        guard let phone, panel.isVisible else { return }
         let f = phone.frame
-        let width = min(max(f.width, 230), 340)
-        let top = (phone.screen ?? .main)?.visibleFrame.maxY ?? .greatestFiniteMagnitude
-        let above = f.maxY + 8
-        let y = above + Self.height <= top ? above : min(f.maxY, top) - Self.height - 8
-        panel.setFrame(NSRect(x: f.midX - width / 2, y: y, width: width, height: Self.height), display: true)
+        panel.setFrame(NSRect(x: f.minX - Self.edge, y: f.minY - Self.edge,
+                              width: f.width + Self.edge * 2, height: f.height + Self.edge + Self.strip), display: true)
     }
 
     private func show() {
-        hideWork?.cancel(); hideWork = nil
-        guard let phone, phone.isVisible, !phone.isMiniaturized, !panel.isVisible else { return }
+        guard let phone, phone.isVisible, !phone.isMiniaturized, !shown else { return }
+        shown = true
+        // the strip mustn't end up under the menu bar
+        if let top = (phone.screen ?? .main)?.visibleFrame.maxY, phone.frame.maxY + Self.strip > top {
+            phone.setFrameOrigin(NSPoint(x: phone.frame.minX, y: top - Self.strip - phone.frame.height))
+        }
+        if !panel.isVisible { phone.addChildWindow(panel, ordered: .below) }
         place()
-        phone.addChildWindow(panel, ordered: .above)
+        phone.hasShadow = false // the frame casts it now
+        animate()
+        scheduleHide()
     }
 
-    private func hover(_ inside: Bool) {
-        hovered = inside
-        if inside { show() } else { scheduleHide(after: 0.6) }
+    // MARK: animation
+
+    private func animate() {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { growth.value = shown ? 1 : 0; settle(); return }
+        guard link == nil, let view = panel.contentView else { return } // already moving: it turns around by itself
+        lastTick = 0
+        let l = view.displayLink(target: self, selector: #selector(tick))
+        l.add(to: .main, forMode: .common)
+        link = l
     }
 
-    private func scheduleHide(after seconds: Double) {
-        guard panel.isVisible, hideWork == nil || seconds > 1 else { return }
-        hideWork?.cancel()
+    /// One step of a critically damped spring: quick start, soft landing, no bounce, and it can turn around midway.
+    @objc private func tick(_ l: CADisplayLink) {
+        let dt = lastTick == 0 ? l.duration : min(l.timestamp - lastTick, 1.0 / 20)
+        lastTick = l.timestamp
+        let target: CGFloat = shown ? 1 : 0
+        let speed: CGFloat = 17
+        let d = growth.value - target, c = velocity + speed * d, decay = exp(-speed * dt)
+        growth.value = target + (d + c * dt) * decay
+        velocity = (velocity - speed * c * dt) * decay
+        panel.invalidateShadow() // it follows the growing shape
+        if abs(growth.value - target) < 0.002, abs(velocity) < 0.05 {
+            growth.value = target
+            settle()
+        }
+    }
+
+    private func settle() {
+        link?.invalidate(); link = nil
+        velocity = 0
+        if shown {
+            DispatchQueue.main.async { [weak self] in self?.panel.invalidateShadow() } // after the last layout
+        } else {
+            phone?.hasShadow = true
+            guard panel.isVisible else { return }
+            phone?.removeChildWindow(panel)
+            panel.orderOut(nil)
+        }
+    }
+
+    // MARK: pointer
+
+    /// On the strip or the phone's status bar. Asked directly: a missed "pointer left" event would leave the frame open.
+    private var pointerIsOnTop: Bool {
+        guard let f = phone?.frame else { return false }
+        let bar = MirrorVideoView.statusBar(f.size)
+        return NSMouseInRect(NSEvent.mouseLocation, NSRect(x: f.minX - Self.edge, y: f.maxY - bar, width: f.width + Self.edge * 2,
+                                                           height: bar + Self.strip), false)
+    }
+
+    /// Tucks the frame away once the pointer has been gone for a moment.
+    private func scheduleHide() {
+        hideWork?.cancel(); hideWork = nil
+        guard shown, !pinned else { return }
         let w = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.hideWork = nil
-            if !self.pinned, !self.hovered { self.hide() }
+            guard let self, self.shown, !self.pinned else { return }
+            if self.pointerIsOnTop { self.scheduleHide(); return }
+            self.shown = false
+            self.animate()
         }
         hideWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: w)
     }
 }
 
-/// Its buttons react to the first click even though the bar never becomes the key window.
+/// Never the key window, but its close and minimize buttons keep their colours.
+private final class ChromePanel: NSPanel {
+    @objc(hasKeyAppearance) private func keyAppearance() -> Bool { true }
+}
+
+/// Its buttons react to the first click even though the frame never becomes the key window.
 private final class FirstMouseHostingView<V: View>: NSHostingView<V> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-private struct MirrorBarView: View {
+private struct MirrorChromeView: View {
+    @ObservedObject var growth: MirrorChrome.Growth
     let feature: MirrorFeature
     weak var window: NSWindow?
     let onHover: (Bool) -> Void
-    @State private var hover = false
     @State private var dragStart: (mouse: CGPoint, origin: CGPoint)?
 
     var body: some View {
-        let shape = Capsule(style: .continuous)
-        HStack(spacing: 8) {
-            light(Color(red: 1, green: 0.37, blue: 0.34), "xmark", "Close") { window?.close() }
-            light(Color(red: 1, green: 0.74, blue: 0.18), "minus", "Minimize") { window?.miniaturize(nil) }
-            Spacer(minLength: 8)
-            KeyBar(feature: feature)
+        GeometryReader { geo in
+            let phone = CGSize(width: geo.size.width - MirrorChrome.edge * 2,
+                               height: geo.size.height - MirrorChrome.edge - MirrorChrome.strip)
+            let radius = MirrorVideoView.cornerRadius(phone)
+            let g = growth.value
+            let top = radius + (20 - radius) * g
+            let bottom = radius + MirrorChrome.edge * g // concentric with the phone's corners
+            let shape = UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: bottom,
+                                               bottomTrailingRadius: bottom, topTrailingRadius: top, style: .continuous)
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    TrafficLights(close: { window?.close() }, minimize: { window?.miniaturize(nil) })
+                        .frame(width: TrafficLights.size.width, height: TrafficLights.size.height)
+                    Spacer(minLength: 8)
+                    KeyBar(feature: feature)
+                }
+                .padding(.leading, 14).padding(.trailing, 10)
+                .frame(height: MirrorChrome.strip)
+                .contentShape(Rectangle())
+                .onHover(perform: onHover) // the strip only: the rest lies behind the phone
+                .opacity(max(0, (g - 0.3) / 0.7))
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(shape)
+            .gesture(DragGesture(minimumDistance: 1).onChanged { _ in drag() }.onEnded { _ in dragStart = nil })
+            .liquidGlass(in: shape, behindWindow: true)
+            .padding(.top, MirrorChrome.strip * (1 - g))
+            .padding([.horizontal, .bottom], MirrorChrome.edge * (1 - g))
         }
-        .padding(.leading, 16).padding(.trailing, 6)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(shape)
-        .gesture(DragGesture(minimumDistance: 1).onChanged { _ in drag() }.onEnded { _ in dragStart = nil })
-        .liquidGlass(in: shape, behindWindow: true)
-        .onHover { hover = $0; onHover($0) }
+        .ignoresSafeArea()
     }
 
-    private func light(_ color: Color, _ symbol: String, _ name: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Circle().fill(color).frame(width: 13, height: 13)
-                .overlay { if hover { Image(systemName: symbol).font(.system(size: 7, weight: .heavy)).foregroundStyle(.black.opacity(0.55)) } }
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain).focusEffectDisabled().help(name).accessibilityLabel(name)
-    }
-
-    /// Drags the phone; this bar is its child window and follows.
+    /// Drags the phone; the frame is its child window and follows. The strip stays below the menu bar.
     private func drag() {
         guard let window else { return }
         let m = NSEvent.mouseLocation
         let s = dragStart ?? (m, window.frame.origin)
         if dragStart == nil { dragStart = s }
-        window.setFrameOrigin(CGPoint(x: s.origin.x + m.x - s.mouse.x, y: s.origin.y + m.y - s.mouse.y))
+        let screen = NSScreen.screens.first { $0.frame.contains(m) } ?? window.screen
+        let top = (screen?.visibleFrame.maxY ?? .greatestFiniteMagnitude) - MirrorChrome.strip - window.frame.height
+        window.setFrameOrigin(CGPoint(x: s.origin.x + m.x - s.mouse.x, y: min(s.origin.y + m.y - s.mouse.y, top)))
     }
 }
 
-/// Status text over the video while not streaming (or when taps can't work).
+/// macOS's own window buttons, so they always look like the ones on every other window. There's no full screen,
+/// so the third stays grey.
+private struct TrafficLights: NSViewRepresentable {
+    static let size = CGSize(width: 60, height: 14)
+    let close: () -> Void
+    let minimize: () -> Void
+
+    func makeNSView(context: Context) -> Group { Group() }
+    func updateNSView(_ view: Group, context: Context) { view.close = close; view.minimize = minimize }
+
+    final class Group: NSView {
+        var close: () -> Void = {}
+        var minimize: () -> Void = {}
+        private var inside = false { didSet { subviews.forEach { $0.needsDisplay = true } } }
+
+        init() {
+            super.init(frame: NSRect(origin: .zero, size: TrafficLights.size))
+            let mask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+            for (i, type) in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].enumerated() {
+                guard let b = NSWindow.standardWindowButton(type, for: mask) else { continue }
+                b.setFrameOrigin(NSPoint(x: CGFloat(i) * 23, y: 0))
+                b.target = self
+                switch type {
+                case .closeButton: b.action = #selector(closeWindow); b.toolTip = "Close"
+                case .miniaturizeButton: b.action = #selector(minimizeWindow); b.toolTip = "Minimize"
+                default: b.action = nil; b.isEnabled = false
+                }
+                addSubview(b)
+            }
+        }
+        required init?(coder: NSCoder) { fatalError() }
+
+        @objc private func closeWindow() { close() }
+        @objc private func minimizeWindow() { minimize() }
+
+        /// The buttons ask their container whether to show × and –. Without an answer they'd just stay plain.
+        @objc(_mouseInGroup:) private func mouseInGroup(_ button: NSButton) -> Bool { inside }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            trackingAreas.forEach(removeTrackingArea)
+            addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+        }
+        override func mouseEntered(with event: NSEvent) { inside = true }
+        override func mouseExited(with event: NSEvent) { inside = false }
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); inside = false }
+    }
+}
+
+/// What's behind "Connecting to …": the phone's wallpaper, and whether dark text reads better on it.
+final class MirrorBackdrop {
+    let image: NSImage?
+    let isLight: Bool
+
+    init(image: NSImage?) {
+        self.image = image
+        var px = [UInt8](repeating: 0, count: 4)
+        if let cg = image?.cgImage(forProposedRect: nil, context: nil, hints: nil), let space = CGColorSpace(name: CGColorSpace.sRGB),
+           let ctx = CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: space,
+                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+           // the text sits across the middle
+           let middle = cg.cropping(to: CGRect(x: 0, y: cg.height * 2 / 5, width: cg.width, height: max(1, cg.height / 5))) {
+            ctx.interpolationQuality = .medium
+            ctx.draw(middle, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        }
+        isLight = 0.299 * Double(px[0]) + 0.587 * Double(px[1]) + 0.114 * Double(px[2]) > 140
+    }
+}
+
+/// Over the video: the blurred wallpaper with "Connecting to …" until the first picture, or why it ended.
 struct MirrorOverlay: View {
+    var info = MirrorInfo()
+    var phone = ""
+    var backdrop: MirrorBackdrop?
+    var live = false
+
+    var body: some View {
+        ZStack {
+            Color.clear
+            if !live, info.status != .idle {
+                MirrorCurtain(info: info, phone: phone, backdrop: backdrop)
+                    .transition(.asymmetric(insertion: .identity, removal: .opacity))
+            }
+            if live, !info.canControl {
+                Text("View only. Check remote control and Accessibility on the phone.")
+                    .multilineTextAlignment(.center).font(.callout).foregroundStyle(.white)
+                    .padding(12).background(RoundedRectangle(cornerRadius: 10).fill(.black.opacity(0.7))).padding(12)
+            }
+        }
+        .animation(.easeInOut(duration: 0.45), value: live)
+    }
+}
+
+private struct MirrorCurtain: View {
     let info: MirrorInfo
     let phone: String
-    @State private var waiting = false
+    let backdrop: MirrorBackdrop?
+    @State private var needsApproval = false
+
     var body: some View {
-        let text: String? = switch info.status {
-        case .idle: nil
-        case .requesting: waiting ? "Allow mirroring on \(phone)…\nTap the Xync notification and approve screen sharing." : "Starting…"
-        case .streaming: info.canControl ? nil : "View only. Check remote control and Accessibility on the phone."
-        case .ended(let why): why
-        }
-        if let text {
-            Text(text).multilineTextAlignment(.center).font(.callout).foregroundStyle(.white)
-                .padding(12).background(RoundedRectangle(cornerRadius: 10).fill(.black.opacity(0.7)))
-                .task(id: info.status) {
-                    waiting = false
-                    guard info.status == .requesting, (try? await Task.sleep(for: .seconds(2.5))) != nil else { return }
-                    waiting = true
+        let ink: Color = backdrop?.isLight == true ? .black : .white
+        GeometryReader { geo in
+            let size = min(geo.size.width * 0.115, 44)
+            ZStack {
+                Group {
+                    if let image = backdrop?.image { Image(nsImage: image).resizable().scaledToFill() }
+                    else { LinearGradient(colors: [Color(white: 0.34), Color(white: 0.12)], startPoint: .top, endPoint: .bottom) }
                 }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .blur(radius: geo.size.width * 0.12, opaque: true)
+                .clipped()
+                VStack(spacing: size * 0.12) {
+                    if case .ended(let why) = info.status {
+                        Text(phone).font(.system(size: size, weight: .bold)).lineLimit(1).minimumScaleFactor(0.5)
+                        Text(why).font(.system(size: size * 0.45, weight: .medium)).opacity(0.7)
+                    } else {
+                        Text("Connecting to").font(.system(size: size * 0.52, weight: .medium)).opacity(0.6)
+                        FillingText(text: phone, size: size)
+                        if needsApproval {
+                            Text("Tap the Xync notification on your phone and approve screen sharing.")
+                                .font(.system(size: size * 0.38)).opacity(0.7).padding(.top, size * 0.4)
+                                .transition(.opacity)
+                        }
+                    }
+                }
+                .multilineTextAlignment(.center)
+                .foregroundStyle(ink)
+                .padding(.horizontal, 24)
+            }
         }
+        .task(id: info.status) {
+            needsApproval = false
+            // phones that start without asking are done long before this
+            guard info.status == .requesting, (try? await Task.sleep(for: .seconds(4))) != nil else { return }
+            withAnimation { needsApproval = true }
+        }
+    }
+}
+
+/// The name in pale letters that fill with solid colour from the bottom, again and again while connecting.
+private struct FillingText: View {
+    let text: String
+    let size: CGFloat
+    @State private var full = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let label = Text(text).font(.system(size: size, weight: .bold)).lineLimit(1).minimumScaleFactor(0.5)
+        label.opacity(0.35)
+            .overlay {
+                label.mask {
+                    LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.12)],
+                                   startPoint: .top, endPoint: .bottom)
+                        .scaleEffect(y: full || reduceMotion ? 1.2 : 0, anchor: .bottom)
+                }
+                .accessibilityHidden(true)
+            }
+            .onAppear {
+                withAnimation(.easeInOut(duration: 1.3).repeatForever(autoreverses: true)) { full = true }
+            }
     }
 }
 
@@ -315,7 +555,7 @@ struct MirrorOverlay: View {
 struct KeyBar: View {
     let feature: MirrorFeature
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 4) {
             KeyButton(glyph: .back, name: "Back", help: "Back (Esc)") { feature.key("back") }
             KeyButton(glyph: .home, name: "Home", help: "Home") { feature.key("home") }
             KeyButton(glyph: .recents, name: "Recent Apps", help: "Recent Apps") { feature.key("recents") }
@@ -323,19 +563,37 @@ struct KeyBar: View {
     }
 }
 
-/// Arrow, circle, square: drawn as one set so size and line weight match.
-private enum KeyGlyph: Shape {
+/// Arrow, app grid, app switcher (the last two as in iPhone Mirroring), drawn as one set so they match.
+private enum KeyGlyph: View {
     case back, home, recents
-    func path(in r: CGRect) -> Path {
+    private static let line = StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
+
+    var body: some View {
         switch self {
         case .back:
             Path { p in
-                p.move(to: CGPoint(x: r.midX + r.width * 0.2, y: r.minY + r.height * 0.02))
-                p.addLine(to: CGPoint(x: r.midX - r.width * 0.28, y: r.midY))
-                p.addLine(to: CGPoint(x: r.midX + r.width * 0.2, y: r.maxY - r.height * 0.02))
+                p.move(to: CGPoint(x: 9, y: 1.5))
+                p.addLine(to: CGPoint(x: 3.5, y: 7))
+                p.addLine(to: CGPoint(x: 9, y: 12.5))
             }
-        case .home: Path(ellipseIn: r)
-        case .recents: Path(roundedRect: r.insetBy(dx: r.width * 0.04, dy: r.height * 0.04), cornerRadius: r.width * 0.24, style: .continuous)
+            .stroke(style: Self.line).frame(width: 14, height: 14)
+        case .home:
+            Path { p in
+                for row in 0..<3 {
+                    for column in 0..<3 {
+                        p.addRoundedRect(in: CGRect(x: 1 + Double(column) * 4.5, y: 1 + Double(row) * 4.5, width: 3, height: 3),
+                                         cornerSize: CGSize(width: 0.9, height: 0.9))
+                    }
+                }
+            }
+            .fill().frame(width: 14, height: 14)
+        case .recents:
+            Path { p in
+                p.addRoundedRect(in: CGRect(x: 6, y: 0.75, width: 8.5, height: 12.5), cornerSize: CGSize(width: 2, height: 2))
+                p.move(to: CGPoint(x: 3.4, y: 1.8)); p.addLine(to: CGPoint(x: 3.4, y: 12.2))
+                p.move(to: CGPoint(x: 0.8, y: 2.8)); p.addLine(to: CGPoint(x: 0.8, y: 11.2))
+            }
+            .stroke(style: Self.line).frame(width: 15, height: 14)
         }
     }
 }
@@ -349,8 +607,7 @@ private struct KeyButton: View {
 
     var body: some View {
         Button(action: action) {
-            glyph.stroke(Color.primary.opacity(hover ? 1 : 0.85), style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
-                .frame(width: 13, height: 13)
+            glyph.foregroundStyle(Color.primary.opacity(hover ? 1 : 0.7))
                 .frame(width: 28, height: 28)
                 .background(Circle().fill(Color.primary.opacity(hover ? 0.14 : 0)))
                 .contentShape(Circle())
@@ -365,6 +622,11 @@ private struct KeyButton: View {
 /// Shows decoded frames and turns mouse/keyboard into input messages (normalized 0–1).
 final class MirrorVideoView: NSView {
     weak var feature: MirrorFeature?
+    /// Being composed with an input method, not typed yet.
+    var markedText = ""
+    /// The last click, in window coordinates.
+    private(set) var lastClick = CGPoint.zero
+    private(set) lazy var dragOut = PhoneDragOut(view: self)
     private let display = AVSampleBufferDisplayLayer()
     private var scrollWork: DispatchWorkItem?
 
@@ -373,6 +635,7 @@ final class MirrorVideoView: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
         display.videoGravity = .resizeAspectFill
+        display.zPosition = -1 // below the overlay
         layer?.addSublayer(display)
         layer?.masksToBounds = true
         layer?.cornerCurve = .continuous
@@ -385,9 +648,14 @@ final class MirrorVideoView: NSView {
         super.layout()
         CATransaction.begin(); CATransaction.setDisableActions(true)
         display.frame = bounds
-        layer?.cornerRadius = min(bounds.width, bounds.height) * 0.11
+        layer?.cornerRadius = Self.cornerRadius(bounds.size)
         CATransaction.commit()
     }
+
+    static func cornerRadius(_ size: CGSize) -> CGFloat { min(size.width, size.height) * 0.11 }
+
+    /// About the height of the phone's status bar in a view of this size.
+    static func statusBar(_ size: CGSize) -> CGFloat { min(max(size.height * 0.038, 16), 28) }
 
     func show(_ buffer: CVPixelBuffer) {
         var fmt: CMVideoFormatDescription?
@@ -429,7 +697,7 @@ final class MirrorVideoView: NSView {
         return (Double(min(max(x, 0), 1)), Double(min(max(y, 0), 1)))
     }
 
-    /// The pointer is (or no longer is) close to the top edge: shows the button bar.
+    /// The pointer is (or no longer is) on the phone's status bar: shows the frame.
     var onPointerNearTop: ((Bool) -> Void)?
     private var nearTop = false
 
@@ -441,7 +709,7 @@ final class MirrorVideoView: NSView {
     override func mouseMoved(with event: NSEvent) { pointerMoved(convert(event.locationInWindow, from: nil)) }
     override func mouseEntered(with event: NSEvent) { pointerMoved(convert(event.locationInWindow, from: nil)) }
     override func mouseExited(with event: NSEvent) { setNearTop(false) }
-    private func pointerMoved(_ p: CGPoint) { setNearTop(bounds.contains(p) && p.y > bounds.maxY - 44) }
+    private func pointerMoved(_ p: CGPoint) { setNearTop(bounds.contains(p) && p.y > bounds.maxY - Self.statusBar(bounds.size)) }
     private func setNearTop(_ near: Bool) {
         guard near != nearTop else { return }
         nearTop = near
@@ -457,12 +725,15 @@ final class MirrorVideoView: NSView {
     private var scrollPoint: CGPoint?
 
     override func mouseDown(with event: NSEvent) {
+        lastClick = event.locationInWindow
+        dragOut.phoneHasItem = false
         let (x, y) = normalized(convert(event.locationInWindow, from: nil))
         feature?.touch("down", x: x, y: y)
         lastMove = Date()
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if dragOut.moved(event) { pendingMove = nil; return }
         let p = normalized(convert(event.locationInWindow, from: nil))
         if Date().timeIntervalSince(lastMove) >= 0.016 {
             feature?.touch("move", x: p.0, y: p.1)
@@ -473,6 +744,7 @@ final class MirrorVideoView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if dragOut.released() { pendingMove = nil; return }
         if let p = pendingMove { feature?.touch("move", x: p.0, y: p.1); pendingMove = nil }
         let (x, y) = normalized(convert(event.locationInWindow, from: nil))
         feature?.touch("up", x: x, y: y)
@@ -506,10 +778,5 @@ final class MirrorVideoView: NSView {
         scrollPoint = nil
         let (x, y) = normalized(p)
         feature?.touch("up", x: x, y: y)
-    }
-
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { feature?.key("back") } // Esc
-        else { super.keyDown(with: event) }
     }
 }

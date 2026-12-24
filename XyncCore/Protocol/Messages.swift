@@ -1433,6 +1433,89 @@ public struct MirrorFrame: XyncMessage {
     }
 }
 
+public struct DragItem: Codable, Equatable, Hashable, Sendable {
+    public var name: String
+    public var size: Int64
+    public var mime: String
+
+    public init(name: String, size: Int64, mime: String) {
+        self.name = name
+        self.size = size
+        self.mime = mime
+    }
+}
+
+public struct MirrorDrag: XyncMessage {
+    public static let type = "mirror.drag"
+    public var id: String
+    public var ts: Int64
+    public var active: Bool
+
+    public init(active: Bool, id: String = newId(), ts: Int64 = nowMs()) {
+        self.active = active
+        self.id = id
+        self.ts = ts
+    }
+}
+
+public struct MirrorDragTake: XyncMessage {
+    public static let type = "mirror.drag.take"
+    public var id: String
+    public var ts: Int64
+
+    public init(id: String = newId(), ts: Int64 = nowMs()) {
+        self.id = id
+        self.ts = ts
+    }
+}
+
+public struct MirrorDragItems: XyncMessage {
+    public static let type = "mirror.drag.items"
+    public var id: String
+    public var ts: Int64
+    public var refId: String
+    public var items: [DragItem]
+    public var error: String?
+
+    public init(refId: String, items: [DragItem], error: String? = nil, id: String = newId(), ts: Int64 = nowMs()) {
+        self.refId = refId
+        self.items = items
+        self.error = error
+        self.id = id
+        self.ts = ts
+    }
+}
+
+public struct InputText: XyncMessage {
+    public static let type = "input.text"
+    public var id: String
+    public var ts: Int64
+    public var text: String
+
+    public init(text: String, id: String = newId(), ts: Int64 = nowMs()) {
+        self.text = text
+        self.id = id
+        self.ts = ts
+    }
+}
+
+public struct InputEdit: XyncMessage {
+    public static let type = "input.edit"
+    public var id: String
+    public var ts: Int64
+    public var action: String
+    public var by: String?
+    public var shift: Bool?
+
+    public init(action: String, by: String? = nil, shift: Bool? = nil, id: String = newId(), ts: Int64 = nowMs()) {
+        self.action = action
+        self.by = by
+        self.shift = shift
+        self.id = id
+        self.ts = ts
+    }
+}
+
 public struct MirrorKeyframe: XyncMessage {
     public static let type = "mirror.keyframe"
     public var id: String
@@ -1589,4 +1672,9 @@ public let allMessageTypes: [any XyncMessage.Type] = [
     InputSwipe.self,
     InputKey.self,
     InputTouch.self,
+    InputText.self,
+    InputEdit.self,
+    MirrorDrag.self,
+    MirrorDragTake.self,
+    MirrorDragItems.self,
 ]
