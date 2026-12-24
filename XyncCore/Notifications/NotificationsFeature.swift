@@ -42,6 +42,8 @@ public struct NotificationsInfo: Equatable {
         public let iconPng: Data?
     }
     public var enabled = true
+    /// The phone shares none: switched off in its Xync, or not allowed there yet.
+    public var offOnPhone = false
     public var authorized: Bool?
     public var showing = 0
     /// Every app on the phone once `refreshApps` has loaded them (until then, those that have notified), by name.
@@ -111,6 +113,12 @@ public final class NotificationsFeature: XyncFeature {
         publish()
     }
 
+    public func disconnected(_ deviceId: String) {
+        guard deviceId == server?.selectedDeviceId else { return }
+        appsLoaded = false // apps may be installed or removed before the next session
+        publish()
+    }
+
     public func attach(to server: XyncServer) {
         self.server = server
         presenter.onReply = { [weak self] id, text in self?.server?.queue.async { self?.userReplied(id, text) } }
@@ -148,12 +156,10 @@ public final class NotificationsFeature: XyncFeature {
     }
 
     public func peerSnapshot(_ snapshot: SyncSnapshot, from deviceId: String) {
-        if deviceId == server?.selectedDeviceId {
-            appsLoaded = false // a new session: apps may have been installed or removed
-            if appsRequest != nil { // asked before the session dropped, so it won't be answered: start over
-                appsBuffer = []
-                requestApps(offset: 0, from: deviceId)
-            }
+        if deviceId == server?.selectedDeviceId, appsLoaded || appsRequest != nil {
+            // switched off or on in the phone app (§5.4), or asked before the session dropped, so it won't be answered
+            appsBuffer = []
+            requestApps(offset: 0, from: deviceId)
         }
         let keep = Set(snapshot.notifications.map(\.key))
         let gone = (items[deviceId] ?? [:]).keys.filter { !keep.contains($0) }
@@ -166,7 +172,10 @@ public final class NotificationsFeature: XyncFeature {
     private func upsert(_ n: NotificationData, from deviceId: String, live: Bool) {
         var apps = seenApps
         if apps[n.packageName] != n.appName { apps[n.packageName] = n.appName; seenApps = apps }
-        let posted = live ? Date() : min(Date(timeIntervalSince1970: Double(n.postedAt) / 1000), Date())
+        let old = items[deviceId]?[n.key]
+        let contentChanged = old == nil || old!.title != n.title || old!.text != n.text || old!.canReply != n.canReply
+        // icons follow a snapshot by themselves (§5.4): that isn't a new notification
+        let posted = live && contentChanged ? Date() : min(Date(timeIntervalSince1970: Double(n.postedAt) / 1000), Date())
         var times = notifiedAt
         if posted > times[n.packageName] ?? .distantPast { times[n.packageName] = posted; notifiedAt = times }
         if let png = n.iconPng.flatMap({ Data(base64Encoded: $0) }), png.count < 64 * 1024 {
@@ -175,13 +184,11 @@ public final class NotificationsFeature: XyncFeature {
             if icons[n.packageName] == nil { icons[n.packageName] = png; appIcons = icons }
         }
         let nid = id(deviceId, n.key)
-        let old = items[deviceId]?[n.key]
         var stored = n
         if stored.iconPng == nil { stored.iconPng = old?.iconPng }
         items[deviceId, default: [:]][n.key] = stored
         guard enabled, !muted.contains(n.packageName) else { return }
 
-        let contentChanged = old == nil || old!.title != n.title || old!.text != n.text || old!.canReply != n.canReply
         let iconArrived = n.iconPng != nil && !withIcon.contains(nid)
         guard contentChanged || iconArrived else { return }
         let icon = stored.iconPng.flatMap { Data(base64Encoded: $0) }
@@ -226,7 +233,7 @@ public final class NotificationsFeature: XyncFeature {
         guard let r = message as? NotifReply, !ok else { return }
         let who = items[deviceId]?[r.key]?.title ?? "the message"
         let why = error == "expired" ? "the phone wasn't reachable" : error == "permission_denied"
-            ? "notification access is off on the phone" : (error ?? "unknown error")
+            ? "Notifications is off in Xync on the phone" : (error ?? "unknown error")
         lastFailure = "Reply to \(who) failed: \(why)"
         presenter.present(id: "xync-failure-\(r.id)", title: "Reply not sent", subtitle: "", body: "\(lastFailure!). Text: \(r.text)",
                           canReply: false, iconPng: nil, quiet: false, isMessage: false, thread: "xync")
@@ -263,7 +270,7 @@ public final class NotificationsFeature: XyncFeature {
 
     // MARK: UI (any thread)
 
-    /// Ask the phone for all its apps, at most once per session.
+    /// Ask the phone for all its apps, once per session (peerSnapshot asks again when something changed there).
     public func refreshApps() {
         server?.queue.async { [self] in
             defer { publish() } // also drops apps that are no longer recent
@@ -350,7 +357,7 @@ public final class NotificationsFeature: XyncFeature {
         }
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         let info = NotificationsInfo(
-            enabled: enabled, authorized: authorized, showing: items.values.reduce(0) { $0 + $1.count },
+            enabled: enabled, offOnPhone: appsLoaded && phoneApps.isEmpty, authorized: authorized, showing: items.values.reduce(0) { $0 + $1.count },
             apps: apps, loadingApps: appsRequest != nil,
             items: enabled ? visibleItems(muted: m) : [],
             lastFailure: lastFailure)

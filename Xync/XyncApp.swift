@@ -89,6 +89,8 @@ final class AppModel: ObservableObject {
     let findPhone = FindPhoneFeature()
     /// The phone was asked to ring (§6.15) and hasn't stopped yet, as far as the Mac knows.
     @Published private(set) var phoneRinging = false
+    /// The phone just refused to ring: Find my phone is switched off there. Goes away after a few seconds.
+    @Published private(set) var ringRefused = false
     private lazy var mirrorWindow = MirrorWindowController(feature: mirror)
     private let callPanel = CallPanelController()
     private let pairingPanel = PairingPanelController()
@@ -160,6 +162,11 @@ final class AppModel: ObservableObject {
         server.register(findPhone)
         findPhone.onChange = { [weak self] on in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.phoneRinging = on } }
+        }
+        findPhone.onFailed = { [weak self] error in
+            guard error == "permission_denied" else { return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.ringRefused = true } }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { MainActor.assumeIsolated { self?.ringRefused = false } }
         }
         presenter.onReveal = { url in NSWorkspace.shared.activateFileViewerSelecting([url]) }
         server.setLocked(license.status.locked) // before start, so a locked Mac never syncs

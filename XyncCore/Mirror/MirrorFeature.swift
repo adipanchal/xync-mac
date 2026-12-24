@@ -253,7 +253,8 @@ public final class MirrorFeature: XyncFeature {
         } else {
             if error == "expired" { sendStop("closed", to: deviceId) }
             finish(.ended(error == "rejected" ? "Declined on the phone" : error == "busy" ? "The phone is already mirroring"
-                : error == "expired" ? "No answer from the phone (allow mirroring there within a minute)" : "The phone couldn't start mirroring"))
+                : error == "expired" ? "No answer from the phone (allow mirroring there within a minute)"
+                : error == "permission_denied" ? "Screen mirroring is off in Xync on the phone" : "The phone couldn't start mirroring"))
         }
     }
 

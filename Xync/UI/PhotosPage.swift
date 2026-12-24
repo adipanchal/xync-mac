@@ -367,7 +367,7 @@ struct PhotosPage: View {
 
     private func message(_ code: String) -> String {
         switch code {
-        case "permission_denied": return "Your phone hasn't let Xync see its photos yet. On the phone, open Xync → Finish setup → Photos on your Mac."
+        case "permission_denied": return "Your phone isn't sharing its photos. Open Xync on your phone, go to Features and switch on Photos."
         case "offline": return "Connect your phone to see its photos and videos."
         case "timeout": return "The phone didn't answer."
         default: return "The phone couldn't list its photos."

@@ -148,5 +148,12 @@ final class PhoneFilesInteropTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: storage.appendingPathComponent("DCIM/Camera/a.jpg").path))
         XCTAssertEqual(change("delete a volume") { phoneFiles.delete(["primary"], completion: $0) }, "not_found")
         XCTAssertTrue(state.phoneFiles.edits.isEmpty)
+
+        // the user stops sharing files in the phone app, then shares them again: the shown folder follows (§5.4)
+        waitUntil(5, "settled") { !state.phoneFiles.loading && !state.phoneFiles.entries.isEmpty }
+        i.fileHandleForWriting.write(Data("off files\n".utf8))
+        waitUntil(5, "folder gone") { state.phoneFiles.error == "permission_denied" && state.phoneFiles.entries.isEmpty }
+        i.fileHandleForWriting.write(Data("on files\n".utf8))
+        waitUntil(5, "folder back") { state.phoneFiles.listedPath == "primary/DCIM" && !state.phoneFiles.entries.isEmpty }
     }
 }

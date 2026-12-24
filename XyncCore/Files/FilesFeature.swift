@@ -314,7 +314,7 @@ public final class FilesFeature: XyncFeature {
             let reason: String
             switch error {
             case "expired": reason = "phone not reachable"
-            case "permission_denied": reason = "phone didn't allow saving there"
+            case "permission_denied": reason = o.destDir == nil ? "Files is off in Xync on the phone" : "phone didn't allow saving there"
             case "not_found": reason = "folder not found"
             case "busy": reason = "phone is busy"
             default: reason = "phone declined"

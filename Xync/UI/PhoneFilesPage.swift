@@ -130,7 +130,7 @@ struct PhoneFilesPage: View {
 
     private func message(_ code: String) -> String {
         switch code {
-        case "permission_denied": return "Your phone hasn't allowed Xync to read its files yet. On the phone, open Xync → Files → Let my Mac browse this phone's files."
+        case "permission_denied": return "Your phone isn't sharing its files. Open Xync on your phone, go to Features → Files and switch on Browse this phone."
         case "offline": return "Connect your phone to browse its files."
         case "not_found": return "This folder isn't on the phone anymore."
         case "timeout": return "The phone didn't answer."

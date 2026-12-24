@@ -29,7 +29,7 @@ public enum PullError: LocalizedError {
     case phone(String), timeout, someFailed(Int)
     public var errorDescription: String? {
         switch self {
-        case .phone(let code): return code == "permission_denied" ? "Xync on the phone isn't allowed to read files." : "The phone couldn't send it (\(code))."
+        case .phone(let code): return code == "permission_denied" ? "The phone isn't sharing this. Check Features in Xync on the phone." : "The phone couldn't send it (\(code))."
         case .timeout: return "The phone didn't answer."
         case .someFailed(let n): return "\(n) file\(n == 1 ? "" : "s") didn't arrive."
         }
@@ -82,24 +82,32 @@ public final class PhoneFilesFeature: XyncFeature {
 
     /// Show a folder ("" = top level).
     public func list(_ path: String) {
-        server?.forSelection { [self] in
-            state.path = path
-            listRequest = nil
-            guard let server, let phone = server.selectedConnected else {
-                state.error = "offline"; state.loading = false; publish(); return
-            }
-            let m = FsList(path: path)
-            listRequest = m.id
-            state.loading = true; state.error = nil
-            publish()
-            server.send(m, to: phone)
-            server.queue.asyncAfter(deadline: .now() + 15) { [weak self] in // requests time out after 15 s
-                guard let self, self.listRequest == m.id else { return }
-                self.listRequest = nil
-                self.state.loading = false; self.state.error = "timeout"
-                self.publish()
-            }
+        server?.forSelection { [self] in load(path) }
+    }
+
+    private func load(_ path: String) {
+        state.path = path
+        listRequest = nil
+        guard let server, let phone = server.selectedConnected else {
+            state.error = "offline"; state.loading = false; publish(); return
         }
+        let m = FsList(path: path)
+        listRequest = m.id
+        state.loading = true; state.error = nil
+        publish()
+        server.send(m, to: phone)
+        server.queue.asyncAfter(deadline: .now() + 15) { [weak self] in // requests time out after 15 s
+            guard let self, self.listRequest == m.id else { return }
+            self.listRequest = nil
+            self.state.loading = false; self.state.error = "timeout"
+            self.publish()
+        }
+    }
+
+    /// A new session, or the user switched something on or off in the phone app (§5.4): list the shown folder again,
+    /// so nothing stays here that the phone no longer shares, and what it shares again comes back by itself.
+    public func peerSnapshot(_ snapshot: SyncSnapshot, from deviceId: String) {
+        if state.listedPath != nil || state.error != nil { load(state.path) }
     }
 
     public func refresh() { server?.forSelection { [self] in list(state.path) } }

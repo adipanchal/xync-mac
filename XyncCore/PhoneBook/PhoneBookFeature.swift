@@ -35,6 +35,8 @@ public final class PhoneBookFeature: XyncFeature {
     private var missedSeen: Int64 = 0
     private var photoQueue: [Bool: [String]] = [false: [], true: []]
     private var photoFlushScheduled = false
+    /// Shown for this phone, so they're kept up to date (see peerSnapshot).
+    private var recentsWanted = false, contactsWanted = false
 
     /// Photos arrived (contactId → JPEG data), `large` or small. Called on the server queue; photos are
     /// not in XyncState so the big blobs aren't compared on every state change.
@@ -50,6 +52,7 @@ public final class PhoneBookFeature: XyncFeature {
         photosReceived = []
         photoQueue = [false: [], true: []]
         missedSeen = 0
+        recentsWanted = false; contactsWanted = false
         publish()
     }
 
@@ -58,14 +61,24 @@ public final class PhoneBookFeature: XyncFeature {
     // MARK: UI (any thread)
 
     public func refreshRecents(older: Bool = false) {
-        server?.forSelection { [self] in
-            let before = older ? state.recents.last?.date : nil
-            request(CallsLogGet(limit: 50, before: before), .recents(older: older)) {
-                $0.loadingRecents = true; $0.recentsError = nil
-            } fail: {
-                $0.loadingRecents = false; $0.recentsError = $1
-            }
+        server?.forSelection { [self] in loadRecents(older: older) }
+    }
+
+    private func loadRecents(older: Bool = false) {
+        recentsWanted = true
+        let before = older ? state.recents.last?.date : nil
+        request(CallsLogGet(limit: 50, before: before), .recents(older: older)) {
+            $0.loadingRecents = true; $0.recentsError = nil
+        } fail: {
+            $0.loadingRecents = false; $0.recentsError = $1
         }
+    }
+
+    /// A new session, or the user switched something on or off in the phone app (§5.4): get the lists again, so
+    /// nothing stays here that the phone no longer shares, and what it shares again comes back by itself.
+    public func peerSnapshot(_ snapshot: SyncSnapshot, from deviceId: String) {
+        if recentsWanted { loadRecents() }
+        if contactsWanted { loadContacts() }
     }
 
     /// The user is looking at the recent calls: missed calls count as seen on the phone too.
@@ -85,11 +98,16 @@ public final class PhoneBookFeature: XyncFeature {
 
     public func refreshContacts() {
         server?.forSelection { [self] in
-            guard !state.loadingContacts else { return }
-            contactsBuffer = []
-            photosAsked = []; photosReceived = [] // photos may have changed: fetch again as rows show up
-            requestContacts(offset: 0)
+            if !state.loadingContacts { loadContacts() }
         }
+    }
+
+    private func loadContacts() {
+        contactsWanted = true
+        pending = pending.filter { if case .contacts = $0.value { false } else { true } } // start over
+        contactsBuffer = []
+        photosAsked = []; photosReceived = [] // photos may have changed: fetch again as rows show up
+        requestContacts(offset: 0)
     }
 
     /// Fetch photos for these contacts (only those with `hasPhoto`), batched: small ones 30 per request,

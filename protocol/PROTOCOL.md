@@ -400,6 +400,9 @@ An **action** is a message the receiver must confirm with
   was hashed); receivers match acks by `refId`, not by order.
 * `ack.error` codes: `failed`, `not_found`, `permission_denied`, `unsupported`,
   `rejected`, `expired`, `bad_offset`, `sha256_mismatch`, `busy`.
+* The user can switch off each feature in the phone app. The phone then behaves as if Android's
+  permission for it were missing: it sends nothing of that feature, refuses its actions with
+  `permission_denied`, and answers its requests with that error or, where there is none, an empty list.
 
 ### 5.3 Dedupe
 
@@ -414,7 +417,10 @@ An **action** is a message the receiver must confirm with
 Sent by both sides first thing in every paired session (and right after pairing).
 The receiver **replaces** its whole view of the peer with it. A side MAY send another
 `sync.snapshot` later in the session when a state source becomes available (e.g. the user
-just granted notification access); the receiver handles it exactly like the first one.
+just granted notification access) or the user switched a feature off or on in the phone app;
+the receiver handles it exactly like the first one. After every snapshot the Mac asks again for
+the lists it had loaded (texts, calls, contacts, photos, the shown folder): nothing stays there that
+the phone no longer shares, and what it shares again comes back by itself.
 
 | Field | Phone sends | Mac sends |
 |---|---|---|
@@ -427,7 +433,7 @@ just granted notification access); the receiver handles it exactly like the firs
 After the snapshot exchange:
 
 * The phone MAY re-send `notif.posted` (with `iconPng`) for snapshot entries to deliver
-  icons; `notif.posted` is an upsert by `key`.
+  icons, also after a snapshot later in the session; `notif.posted` is an upsert by `key`.
 * **Clipboard catch-up:** if the two hashes differ, the side whose `clipboard.ts` is
   larger sends a `clipboard` message with that content (if it still has it). If the `ts` values are equal, the Mac's copy wins.
 
@@ -551,8 +557,9 @@ Direction: **P→M** phone to Mac, **M→P** Mac to phone, **both**. All message
   `iconPng?` (same limits as a Notification's; always the app's own icon, never a contact photo).
   The phone lists apps with a launcher icon, except Xync, sorted by `name`; it needs no permission
   beyond `QUERY_ALL_PACKAGES`. Paging by `offset` (number of apps already received); 24 icons of
-  24 KiB fit a frame (§3). The Mac asks when its Notifications page opens, at most once per session,
-  and keeps the list in memory only.
+  24 KiB fit a frame (§3). The Mac asks when its Notifications page opens, once per session and again
+  after a new snapshot in it (§5.4), and keeps the list in memory only. The list is empty while the
+  phone shares no notifications (switched off in its app, or notification access is missing).
 * Android 15+ hides content of notifications that contain one-time codes from
   third-party listeners; such notifications arrive with the redacted text.
 
@@ -839,7 +846,8 @@ A path with an empty, `.` or `..` segment, or an unknown volume, is answered wit
 * `fs.list` and `fs.pull` are requests like `sms.*.get` (§6.6): not queued, 15 s timeout.
   `entries` are in no particular order; symbolic links are not listed. Hidden entries (name starting
   with `.`) are included; the Mac hides them.
-* `fs.list ""` lists the **mounted** volumes (internal first). It needs no permission. Volumes come
+* `fs.list ""` lists the **mounted** volumes (internal first). It needs no permission, but is refused
+  too (`permission_denied`) while the user has browsing switched off in the phone app. Volumes come
   and go (card removed, USB drive plugged in), so the Mac lists the top level again whenever it shows it.
   Android: `StorageManager.getStorageVolumes()`; `kind` is `usb` when the system calls it a USB
   drive, else `sdcard` for removable volumes.

@@ -120,7 +120,7 @@ struct CallsPage: View {
                         Text("No Results").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
                     } else {
                         EmptyState(loading: pb.loadingRecents, error: pb.recentsError, loaded: pb.recentsLoaded,
-                                   empty: "No recent calls. If you expected some, on your phone open Xync → Texts & calls → Turn on, and allow Call logs.") {
+                                   empty: "No recent calls. If you expected some, open Xync on your phone, go to Features and switch on Calls.") {
                             model.phoneBook.refreshRecents()
                         }
                     }
@@ -494,7 +494,7 @@ struct ContactsPage: View {
                             Text("No Results").font(.title3.weight(.semibold)).foregroundStyle(.secondary)
                         } else {
                             EmptyState(loading: pb.loadingContacts, error: pb.contactsError, loaded: pb.contactsLoaded,
-                                       empty: "No contacts. If you expected some, on your phone open Xync → Texts & calls → Turn on, and allow Contacts.") {
+                                       empty: "No contacts. If you expected some, open Xync on your phone, go to Features → Messages and allow Show names.") {
                                 model.phoneBook.refreshContacts()
                             }
                         }

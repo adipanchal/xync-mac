@@ -272,7 +272,7 @@ private struct PhoneHeader: View {
                             .headerButton(prominent: false)
                             .help("Choose files to send to your phone")
                         Button { model.findPhone.toggle() } label: {
-                            Label(model.phoneRinging ? "Stop Ringing" : "Find Phone",
+                            Label(model.phoneRinging ? "Stop Ringing" : model.ringRefused ? "Off on Phone" : "Find Phone",
                                   systemImage: model.phoneRinging ? "speaker.slash.fill" : "bell.and.waves.left.and.right.fill").padding(.horizontal, 4)
                         }
                         .headerButton(prominent: false)
@@ -918,7 +918,7 @@ private struct MessagesSection: View {
                 if sms.loadingThreads { ProgressView().controlSize(.small).padding(.vertical, 18).frame(maxWidth: .infinity, maxHeight: .infinity) }
                 else if let e = sms.error { EmptyNote(symbol: "exclamationmark.bubble", title: "Couldn't load messages", detail: e) }
                 else if model.connectedPhone == nil { EmptyNote(symbol: "message", title: "Connect your phone to see messages") }
-                else { EmptyNote(symbol: "message", title: "No messages yet") }
+                else { EmptyNote(symbol: "message", title: "No messages", detail: "If you expected some, switch on Messages in Xync on your phone.") }
             } else {
                 ForEach(Array(sms.threads.prefix(4).enumerated()), id: \.element.threadId) { i, t in
                     ThreadRow(thread: t, divider: i < min(4, sms.threads.count) - 1)
@@ -992,7 +992,7 @@ private struct CallsSection: View {
                 if pb.loadingRecents { ProgressView().controlSize(.small).padding(.vertical, 18).frame(maxWidth: .infinity, maxHeight: .infinity) }
                 else if let e = pb.recentsError { EmptyNote(symbol: "phone.badge.exclamationmark", title: "Couldn't load calls", detail: e) }
                 else if model.connectedPhone == nil { EmptyNote(symbol: "phone", title: "Connect your phone to see calls") }
-                else { EmptyNote(symbol: "phone", title: "No recent calls") }
+                else { EmptyNote(symbol: "phone", title: "No recent calls", detail: "If you expected some, switch on Calls in Xync on your phone.") }
             } else {
                 let groups = CallGroup.make(pb.recents, limit: 4)
                 ForEach(groups) { g in CallRow(call: g.latest, count: g.count, divider: g.id != groups.last?.id) }

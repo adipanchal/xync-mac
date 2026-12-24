@@ -111,7 +111,7 @@ public final class CallsFeature: XyncFeature {
         guard !ok, message is CallAction || message is CallDial else { return }
         let what = (message as? CallAction)?.action ?? "dial"
         if what == "mute" || what == "unmute" { server?.mutateState { s in if s.call?.state == .active { s.call?.muted = what == "unmute" } } }
-        let why = error == "permission_denied" ? "phone permission is off in Xync on the phone"
+        let why = error == "permission_denied" ? "Calls is off in Xync on the phone"
             : error == "not_found" ? "the call already ended" : error == "expired" ? "phone not reachable" : "the phone refused"
         server?.mutateState { $0.callError = "Couldn't \(what): \(why)" }
     }

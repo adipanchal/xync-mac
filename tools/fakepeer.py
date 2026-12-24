@@ -366,6 +366,7 @@ class Peer:
             self.pairing_mode = True
         self.processed: list[dict] = []              # every handled message (tests inspect this)
         self._mirror_task = None
+        self.off: set[str] = set()                   # phone: features its user switched off (§5.4)
         files_dir = Path(args.files_dir) if args.files_dir else (
             (state_dir / "files") if state_dir else Path.home() / ".xync-fakepeer" / f"{self.role}-ephemeral" / "files")
         self.files = Files(self, files_dir, drop_after_chunks=args.drop_after_chunks)
@@ -910,15 +911,15 @@ class Peer:
             self.peer_view["call"] = {k: msg[k] for k in ("state", "number", "contactName", "muted") if k in msg}
         elif self.role == "phone" and not self.args.no_auto_respond:
             if t == "sms.threads.get":
-                await s.send(self._fixture("sms.threads", refId=msg["id"]))
+                await s.send(self._fixture("sms.threads", refId=msg["id"], **({"threads": [], "hasMore": False} if "messages" in self.off else {})))
             elif t == "sms.messages.get":
                 await s.send(self._fixture("sms.messages", refId=msg["id"], threadId=msg["threadId"]))
             elif t == "calls.log.get":
-                await s.send(self._fixture("calls.log", refId=msg["id"], hasMore=False))
+                await s.send(self._fixture("calls.log", refId=msg["id"], hasMore=False, **({"calls": []} if "calls" in self.off else {})))
             elif t == "contacts.get":
-                await s.send(self._fixture("contacts", refId=msg["id"]))
+                await s.send(self._fixture("contacts", refId=msg["id"], **({"contacts": []} if {"messages", "calls"} <= self.off else {})))
             elif t == "notif.apps.get":
-                await s.send(self._fixture("notif.apps", refId=msg["id"]))
+                await s.send(self._fixture("notif.apps", refId=msg["id"], **({"apps": [], "hasMore": False} if "notifications" in self.off else {})))
             elif t == "contacts.photos.get":
                 f = self._fixture("contacts.photos")
                 photos = [p for p in f["photos"] if p["contactId"] in msg["contactIds"]]
@@ -1022,7 +1023,7 @@ class Peer:
 
     def _snapshot(self) -> dict:
         if self.role == "phone":
-            snap = self._fixture("sync.snapshot")
+            snap = self._fixture("sync.snapshot", **({"notifications": []} if "notifications" in self.off else {}))
         else:
             snap = bp.make_msg("sync.snapshot", notifications=[], dnd={"on": False})
         snap.pop("clipboard", None)
@@ -1049,6 +1050,8 @@ class Peer:
         return self._fs_volumes()[parts[0]][0].joinpath(*parts[1:])
 
     def _fs_listing(self, msg: dict) -> dict:
+        if "files" in self.off:
+            return bp.make_msg("fs.listing", refId=msg["id"], path=msg["path"], entries=[], error="permission_denied")
         if self.args.fs_root is None:  # no real folder: the fixture, for whatever path was asked
             return self._fixture("fs.listing.volumes" if msg["path"] == "" else "fs.listing", refId=msg["id"], path=msg["path"])
         if msg["path"] == "":
@@ -1320,6 +1323,7 @@ class Peer:
   forget                      delete all paired peers
   pause | unpause             (mac) disconnect the phone without unpairing / let it back in (§4.11)
   resume                      (phone) connect as if the user had tapped Reconnect (§4.11)
+  off | on <feature>          (phone) the user switches notifications, messages, calls or files off / on (§5.4)
   drop                        close the connection now (tests reconnect)
   status                      connection, peer state, pending actions
   quit"""
@@ -1404,6 +1408,10 @@ class Peer:
         elif cmd == "resume":
             self.resume = True
             self.kick.set()
+        elif cmd in ("off", "on") and args:
+            (self.off.add if cmd == "off" else self.off.discard)(args[0])
+            if self.active:
+                await self.active.send(self._snapshot())
         elif cmd == "drop":
             if self.active:
                 await self.active.close("dropped by user")

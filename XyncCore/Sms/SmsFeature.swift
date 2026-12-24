@@ -59,6 +59,8 @@ public final class SmsFeature: XyncFeature {
     /// Conversations read on this Mac, up to which date (§6.6 sms.read): they stay read here even if the
     /// phone couldn't mark them.
     private var readUpTo: [String: Int64] = [:]
+    /// The list was shown for this phone, so it's kept up to date (see peerSnapshot).
+    private var threadsWanted = false
 
     public init() {}
 
@@ -68,6 +70,7 @@ public final class SmsFeature: XyncFeature {
         outgoing.removeAll()
         recentIncoming.removeAll()
         readUpTo.removeAll()
+        threadsWanted = false
         publish()
     }
 
@@ -85,10 +88,19 @@ public final class SmsFeature: XyncFeature {
     // MARK: UI (any thread)
 
     public func refreshThreads(older: Bool = false, selection: UUID? = nil) {
-        server?.forSelection(selection) { [self] in
-            let before = older ? state.threads.last?.date : nil
-            request(SmsThreadsGet(limit: 50, before: before), .threads(older: older)) { $0.loadingThreads = true }
-        }
+        server?.forSelection(selection) { [self] in loadThreads(older: older) }
+    }
+
+    private func loadThreads(older: Bool = false) {
+        threadsWanted = true
+        let before = older ? state.threads.last?.date : nil
+        request(SmsThreadsGet(limit: 50, before: before), .threads(older: older)) { $0.loadingThreads = true }
+    }
+
+    /// A new session, or the user switched something on or off in the phone app (§5.4): get the list again, so
+    /// nothing stays here that the phone no longer shares, and what it shares again comes back by itself.
+    public func peerSnapshot(_ snapshot: SyncSnapshot, from deviceId: String) {
+        if threadsWanted { loadThreads() }
     }
 
     public func loadMessages(_ threadId: String, older: Bool = false, selection: UUID? = nil) {
@@ -171,6 +183,7 @@ public final class SmsFeature: XyncFeature {
             var ids = Set(older ? state.threads.map(\.threadId) : [])
             let page = t.threads.filter { ids.insert($0.threadId).inserted }.map(applyRead)
             state.threads = older ? state.threads + page : page
+            if state.threads.isEmpty { state.messages = state.messages.filter { $0.key.hasPrefix("new:") } } // Messages is off there
             state.threadsHasMore = t.hasMore && !page.isEmpty
             state.loadingThreads = false
             Log.write("sms: \(t.threads.count) threads loaded (more: \(t.hasMore))") // counts only, never content
@@ -220,7 +233,7 @@ public final class SmsFeature: XyncFeature {
         guard let s = message as? SmsSend, let key = outgoing.removeValue(forKey: s.id),
               let i = state.messages[key]?.firstIndex(where: { $0.id == s.id }) else { return }
         state.messages[key]![i].status = ok ? .sent : .failed(error == "expired" ? "phone not reachable" : error == "permission_denied"
-            ? "SMS permission is off on the phone" : "not sent")
+            ? "Messages is off in Xync on the phone" : "not sent")
         publish()
         if ok, let selection = server?.selectionID {
             server?.queue.asyncAfter(deadline: .now() + 1.5) { [weak self] in

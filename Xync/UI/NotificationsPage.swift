@@ -56,6 +56,9 @@ struct NotificationsPage: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if model.connectedPhone == nil {
             EmptyNote(symbol: "bell.slash", title: "Your phone isn't connected", detail: "Its notifications appear here when it is.")
+        } else if info.offOnPhone {
+            EmptyNote(symbol: "bell.slash", title: "Notifications are off on your phone",
+                      detail: "Open Xync on your phone, go to Features and switch on Notifications.")
         } else {
             EmptyNote(symbol: "bell", title: "No Notifications", detail: "You're all caught up.")
         }

@@ -331,7 +331,7 @@ private struct MenuControlTile: View {
             return page(.notifications, n == 0 ? "None" : "\(n) New", badge: n)
         case .findPhone:
             let on = model.phoneRinging
-            return .init(control, symbol: on ? "speaker.slash.fill" : nil, title: on ? "Stop" : nil, detail: on ? "Ringing" : "Play Sound",
+            return .init(control, symbol: on ? "speaker.slash.fill" : nil, title: on ? "Stop" : nil, detail: on ? "Ringing" : model.ringRefused ? "Off on Phone" : "Play Sound",
                          on: on, enabled: connected || on) { model.findPhone.toggle() }
         case .clipboard: return toggle(s.clipboardEnabled) { model.clipboard.setEnabled($0) }
         case .phoneAlerts: return toggle(s.notifications.enabled) { model.notifications.setEnabled($0) }

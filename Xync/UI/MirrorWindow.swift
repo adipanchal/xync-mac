@@ -511,7 +511,7 @@ struct MirrorOverlay: View {
                     .transition(.asymmetric(insertion: .identity, removal: .opacity))
             }
             if live, !info.canControl {
-                Text("View only. Check remote control and Accessibility on the phone.")
+                Text("View only. To control your phone from here, open Xync on it and go to Features → Screen mirroring.")
                     .multilineTextAlignment(.center).font(.callout).foregroundStyle(.white)
                     .padding(12).background(RoundedRectangle(cornerRadius: 10).fill(.black.opacity(0.7))).padding(12)
             }

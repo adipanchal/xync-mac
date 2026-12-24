@@ -57,7 +57,7 @@ struct MessagesPane: View {
                     } else {
                         VStack(spacing: 6) {
                             if sms.loadingThreads { ProgressView() }
-                            Text(sms.loadingThreads ? "Loading…" : sms.error ?? "No conversations yet. On your phone, open Xync → Texts & calls → Turn on.")
+                            Text(sms.loadingThreads ? "Loading…" : sms.error ?? "No conversations. If you expected some, open Xync on your phone, go to Features and switch on Messages.")
                                 .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).padding()
                         }
                     }

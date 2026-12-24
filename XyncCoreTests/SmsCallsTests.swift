@@ -168,5 +168,19 @@ final class SmsCallsInteropTests: XCTestCase {
         waitUntil(5, "refreshed") { !state.sms.loadingThreads && state.sms.threads.first?.snippet != "Great, see you" }
         XCTAssertEqual(state.sms.threads.first { $0.threadId == "42" }?.unreadCount, 0)
         XCTAssertEqual(out.components(separatedBy: "<- calls.read").count, 2)
+
+        // the user switches features off in the phone app: what they shared goes away here, without a click (§5.4)
+        say("off messages")
+        waitUntil(5, "texts gone") { state.sms.threads.isEmpty && state.sms.messages.isEmpty }
+        XCTAssertEqual(state.phoneBook.recents.count, 3)
+        say("off calls") // contacts belong to both
+        waitUntil(5, "calls and contacts gone") { state.phoneBook.recents.isEmpty && state.phoneBook.contacts.isEmpty }
+        XCTAssertNil(state.sms.error ?? state.phoneBook.recentsError ?? state.phoneBook.contactsError)
+        // and on again: it's all back by itself
+        say("on messages")
+        waitUntil(5, "texts and contacts back") { state.sms.threads.count == 2 && state.phoneBook.contacts.count == 2 }
+        XCTAssertTrue(state.phoneBook.recents.isEmpty)
+        say("on calls")
+        waitUntil(5, "calls back") { state.phoneBook.recents.count == 3 }
     }
 }

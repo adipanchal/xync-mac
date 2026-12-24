@@ -95,6 +95,7 @@ final class NotificationsInteropTests: XCTestCase {
         say(in1, "send notif.posted")
         waitUntil(5, "icon update") { ui.shown.count == 3 }
         XCTAssertTrue(ui.shown[2].quiet && ui.shown[2].hasIcon && ui.shown[2].canReply)
+        XCTAssertEqual(state.notifications.apps.first { $0.name == "WhatsApp" }?.recent, false, "an icon alone isn't a new notification")
         // new message on the same conversation -> banner
         say(in1, #"send notif.posted text="Are you coming?""#)
         waitUntil(5, "banner") { ui.shown.count == 4 }
@@ -126,6 +127,13 @@ final class NotificationsInteropTests: XCTestCase {
         XCTAssertEqual(app("WhatsApp")!.lastNotified!.timeIntervalSinceNow, 0, accuracy: 30)
         XCTAssertNotNil(app("WhatsApp")?.iconPng)
         XCTAssertEqual(state.notifications.apps.first { $0.packageName == "com.google.android.gm" }?.muted, true) // not in the phone's list: kept
+
+        // switched off in the phone app: everything goes away here and the page can say why; on again, it's all back (§5.4)
+        XCTAssertFalse(state.notifications.offOnPhone)
+        say(in1, "off notifications")
+        waitUntil(5, "off on the phone") { state.notifications.offOnPhone && state.notifications.items.isEmpty }
+        say(in1, "on notifications")
+        waitUntil(5, "on again") { !state.notifications.offOnPhone && state.notifications.items.contains { $0.id == "\(phoneId)|\(waKey)" } }
 
         // reply and clear from the Notifications page reach the phone as actions (fakepeer acks ok)
         feature.reply(id: "\(phoneId)|\(waKey)", text: "On my way!")
