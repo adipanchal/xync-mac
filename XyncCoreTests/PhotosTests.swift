@@ -58,7 +58,7 @@ final class PhotosInteropTests: XCTestCase {
 
         let files = FilesFeature(directory: tmp.appendingPathComponent("mac-downloads"))
         let photos = PhotosFeature(files: files)
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults), advertises: false)
         let desktop = tmp.appendingPathComponent("desktop.png")
         let wallpaper = WallpaperFeature(macImage: { desktop })
         server.register(files); server.register(photos); server.register(wallpaper)

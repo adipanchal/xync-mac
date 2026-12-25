@@ -51,7 +51,7 @@ final class NotificationsInteropTests: XCTestCase {
 
         let ui = FakePresenter()
         let feature = NotificationsFeature(presenter: ui, defaults: defaults)
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults), advertises: false)
         server.register(feature)
         var state = XyncState()
         server.onState = { state = $0 }

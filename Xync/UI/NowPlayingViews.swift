@@ -15,6 +15,7 @@ struct NowPlayingSection: View {
                 NowPlayingCard(p: p, art: model.nowPlayingArt).padding(10)
             } else {
                 EmptyNote(symbol: "music.note", title: "Nothing Playing", detail: "Play music, a podcast or a video on your phone.")
+                if let v = model.phoneVolume { VolumeSlider(volume: v).padding(10) }
             }
         }
     }
@@ -162,7 +163,7 @@ func clock(_ ms: Int64) -> String {
     return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
 }
 
-/// The phone's volume for what's playing.
+/// The phone's volume.
 struct VolumeSlider: View {
     @EnvironmentObject var model: AppModel
     let volume: Int

@@ -122,8 +122,8 @@ class Store:
         self.data["peers"] = others + [rec]
         self.save()
 
-    def forget(self):
-        self.data["peers"] = []
+    def forget(self, device_id: str | None = None):
+        self.data["peers"] = [p for p in self.data["peers"] if device_id and p["deviceId"] != device_id]
         self.data.pop("lastAddr", None)
         self.save()
 
@@ -344,6 +344,8 @@ class Peer:
         self.pairing_mode = bool(args.pair) or (self.role == "phone" and not self.store.peers)
         self.paused = False   # mac: the user disconnected the phone (§4.11)
         self.resume = False   # phone: the user asked to connect (§4.11)
+        self.leaving = False  # phone: the user removed the Mac, which doesn't know yet (§4.14)
+        self.removed: set[str] = set()  # mac: phones the user removed (§4.14)
         self.sessions: dict[str, Session] = {}      # authenticated, by peer deviceId
         self.active: Session | None = None
         self.queue: "OrderedDict[str, Pending]" = OrderedDict()
@@ -635,6 +637,13 @@ class Peer:
             await self._start_pairing(s)
             return
         known = self.store.find_peer(s.peer_hello["deviceId"], s.peer_hello["identityPub"])
+        if known and self.role == "phone" and self.leaving:  # §4.14
+            self.leaving = False
+            self.store.forget()
+            await s.send(bp.make_msg("error", code="unpaired"))
+            self.banner("removed the Mac and told it")
+            await s.close("unpaired")
+            return
         if known and self.role == "mac" and self.paused:
             s.state = "held"
             self.log("paused: waiting for the phone's first frame")
@@ -647,7 +656,8 @@ class Peer:
             await self._start_pairing(s)
         else:
             self.banner(f"rejecting unknown device '{s.peer_name}' {s.peer_id} (not in pairing mode)")
-            await s.send(bp.make_msg("error", code="not_paired", message="Not paired. Start pairing on both devices."))
+            code = "unpaired" if s.peer_id in self.removed else "not_paired"
+            await s.send(bp.make_msg("error", code=code, message="Not paired. Start pairing on both devices."))
             await s.close("not_paired")
 
     async def _start_pairing(self, s: Session):
@@ -778,8 +788,12 @@ class Peer:
                 self.log(_c("31", f"  schema: {err}"))
 
         if t == "error":
-            if msg.get("code") == "not_paired" and self.qr:
+            if msg.get("code") in ("not_paired", "unpaired") and self.qr:
                 self.banner("This QR code has expired")
+            elif msg.get("code") == "unpaired" and self.store.find_peer(s.peer_id, s.peer_hello["identityPub"]):
+                self.store.forget(s.peer_id)  # §4.14
+                self.banner(f"'{s.peer_name}' removed this device: forgotten here too")
+                self.emit("unpaired", s.peer_id)
             raise Closed(f"peer error: {msg.get('code')}")
         if s.state == "held" and t == "pair.request":
             await self._start_pairing(s)
@@ -1320,7 +1334,8 @@ class Peer:
   files                       list transfers
   confirm | reject            answer a pairing request
   pair                        enter pairing mode (phone: also accept any Mac)
-  forget                      delete all paired peers
+  forget                      delete all paired peers, without telling them (as a reinstalled app)
+  remove                      remove the paired peer as its user would, and tell it (§4.14)
   pause | unpause             (mac) disconnect the phone without unpairing / let it back in (§4.11)
   resume                      (phone) connect as if the user had tapped Reconnect (§4.11)
   off | on <feature>          (phone) the user switches notifications, messages, calls or files off / on (§5.4)
@@ -1397,6 +1412,19 @@ class Peer:
         elif cmd == "forget":
             self.store.forget()
             self.log("forgot all paired peers")
+        elif cmd == "remove":  # §4.14
+            if self.role == "phone":
+                self.leaving = True  # tells the Mac on a new connection
+                if self.active:
+                    await self.active.close("removed")
+                self.kick.set()
+            else:
+                self.removed |= {p["deviceId"] for p in self.store.peers}
+                self.store.forget()
+                self.log("removed the phone")
+                if self.active:
+                    await self.active.send(bp.make_msg("error", code="unpaired"))
+                    await self.active.close("unpaired")
         elif cmd == "pause":
             self.paused = True
             self.log("paused: the phone stays disconnected until 'unpause' or its user reconnects")

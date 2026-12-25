@@ -455,14 +455,14 @@ private struct PlayerTile: View {
     }
 }
 
-/// The phone's media volume, like Control Center's Sound. It's known only while something plays.
+/// The phone's media volume, like Control Center's Sound.
 private struct VolumeTile: View {
     @EnvironmentObject var model: AppModel
     let size: MenuControl.Size
     @State private var hover = false
 
     var body: some View {
-        let volume = model.connectedPhone == nil ? nil : model.nowPlaying?.volume
+        let volume = model.connectedPhone == nil ? nil : model.phoneVolume
         VStack(alignment: .leading, spacing: 7) {
             Text("Phone Volume").font(.system(size: 12, weight: .semibold)).lineLimit(1)
             HStack(spacing: 8) {
@@ -477,7 +477,8 @@ private struct VolumeTile: View {
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .menuGlass(in: RoundedRectangle(cornerRadius: MenuGrid.radius, style: .continuous))
-        .help(volume == nil ? "Available while your phone plays something" : "")
+        .help(volume != nil ? "" : model.connectedPhone == nil ? "Connect your phone to change its volume"
+              : model.nowPlaying != nil ? "This can't be changed for what's playing now" : "Turn on Now playing in Xync on your phone")
     }
 }
 

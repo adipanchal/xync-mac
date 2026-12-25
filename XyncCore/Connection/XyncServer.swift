@@ -125,8 +125,10 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
         feature.handlesAllPhones || id == selectedDeviceId
     }
 
-    public init(identity: IdentityStore = IdentityStore(), pairing: PairingStore = PairingStore()) {
+    /// `advertises`: false in tests, or every phone on the network would list their servers as Macs to connect to.
+    public init(identity: IdentityStore = IdentityStore(), pairing: PairingStore = PairingStore(), advertises: Bool = true) {
         self.identity = identity
+        self.advertises = advertises
         self.pairing = pairing
         state.selectedDeviceId = pairing.selectedId
         displayed = state.selectionID
@@ -239,15 +241,22 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
         state.pairingModeUntil == nil ? "Xync Mac " + String(identity.deviceId.prefix(6)) : identity.name
     }
 
-    private var service: NWListener.Service {
-        NWListener.Service(name: discoveryName, type: Self.serviceType, domain: nil,
+    private let advertises: Bool
+
+    private var service: NWListener.Service? {
+        guard advertises else { return nil }
+        return NWListener.Service(name: discoveryName, type: Self.serviceType, domain: nil,
                            txtRecord: NWTXTRecord(["id": identity.deviceId, "v": "\(protocolVersion)"]))
+    }
+
+    private func startBeacon(_ port: UInt16) {
+        if advertises { beacon.start(deviceId: identity.deviceId, tcpPort: port, name: discoveryName) }
     }
 
     private func refreshAdvertisement() {
         guard state.listening, let port = state.port else { return }
         listener?.service = service
-        beacon.start(deviceId: identity.deviceId, tcpPort: port, name: discoveryName)
+        startBeacon(port)
     }
 
     private func startNetworking(port: UInt16) {
@@ -271,7 +280,7 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
                     self.state.port = p
                     self.state.listening = true
                     self.refreshPairingQR()
-                    self.beacon.start(deviceId: self.identity.deviceId, tcpPort: p, name: self.discoveryName)
+                    self.startBeacon(p)
                     self.event("Listening on port \(p)")
                 case .failed(let err):
                     l.cancel()
@@ -323,7 +332,7 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
 
     // MARK: - Called by PeerConnection (on queue)
 
-    enum Classification { case known, paused, pairing, unlicensed, reject }
+    enum Classification { case known, paused, pairing, unlicensed, removed, reject }
 
     func classify(_ hello: Hello) -> Classification {
         if let p = pairing.find(deviceId: hello.deviceId, identityPub: hello.identityPub) {
@@ -331,7 +340,7 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
             return pairing.isPaused(p.deviceId) ? .paused : .known
         }
         if !locked, let until = state.pairingModeUntil, until > Date() { return .pairing }
-        return .reject
+        return pairing.wasRemoved(hello) ? .removed : .reject
     }
 
     func snapshot(for id: String) -> SyncSnapshot {
@@ -615,16 +624,29 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
         }
     }
 
+    /// The user removed the phone. It's told now, or when it next connects (§4.14).
     public func forget(deviceId: String) {
         queue.async { [self] in
-            pairing.forget(deviceId)
-            revoke(deviceId)
-            if selectedDeviceId == deviceId { select(pairing.selectedId) }
+            pairing.forget(deviceId, tell: true)
+            forgotten(deviceId)
             event("Forgot phone")
         }
     }
 
-    private func revoke(_ id: String, except accepted: PeerConnection? = nil) {
+    /// The phone's user removed this Mac (§4.14).
+    func removedByPhone(_ hello: Hello) {
+        guard pairing.find(deviceId: hello.deviceId, identityPub: hello.identityPub) != nil else { return }
+        pairing.forget(hello.deviceId)
+        forgotten(hello.deviceId)
+        event("\(hello.name) removed this Mac: forgotten here too")
+    }
+
+    private func forgotten(_ id: String) {
+        revoke(id, code: "unpaired")
+        if selectedDeviceId == id { select(pairing.selectedId) }
+    }
+
+    private func revoke(_ id: String, except accepted: PeerConnection? = nil, code: String = "not_paired") {
         // A feature may publish while clearing its caches. Show only the complete change.
         changingSelection = true
         defer { changingSelection = false }
@@ -634,7 +656,7 @@ public final class XyncServer: @unchecked Sendable { // all state is confined to
         if let c = active[id], c !== accepted {
             if state.pairing?.connectionId == c.id { state.pairing = nil }
             active[id] = nil
-            c.fail("not_paired", "This Mac forgot the phone", reason: "forgotten")
+            c.fail(code, "This Mac forgot the phone", reason: "forgotten")
         }
         phoneViews[id] = nil
         queues[id] = nil

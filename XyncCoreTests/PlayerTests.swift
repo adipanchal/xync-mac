@@ -26,11 +26,13 @@ final class PlayerInteropTests: XCTestCase {
         let art = Data((0..<4000).map { UInt8($0 % 241) })
         try art.write(to: tmp.appendingPathComponent("art.jpg"))
 
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults), advertises: false)
         let player = PlayerFeature()
         server.register(player)
         var now: NowPlaying?
         var updates = 0
+        var volume: Int?
+        player.onVolume = { v in DispatchQueue.main.async { volume = v } }
         player.onChange = { p in DispatchQueue.main.async { now = p; updates += 1 } }
         var state = XyncState()
         server.onState = { state = $0 }
@@ -80,7 +82,7 @@ final class PlayerInteropTests: XCTestCase {
         player.setVolume(70)
         player.setVolume(71)
         player.setVolume(72)
-        waitUntil(5, "volume") { out.contains("\"volume\": 72") && now?.volume == 72 }
+        waitUntil(5, "volume") { out.contains("\"volume\": 72") && now?.volume == 72 && volume == 72 }
 
         // next track: a new artKey, but the fakepeer sends the same file as its art
         player.next()
@@ -90,7 +92,15 @@ final class PlayerInteropTests: XCTestCase {
 
         // nothing playing any more
         i.fileHandleForWriting.write(Data("send player.state.inactive\n".utf8))
-        waitUntil(5, "inactive") { now == nil }
+        waitUntil(5, "inactive") { now == nil && volume == nil }
+        player.setVolume(10) // an older phone app: no volume without a player
+
+        // nothing playing, but the phone's volume can be changed
+        i.fileHandleForWriting.write(Data("send player.state.inactive.volume\n".utf8))
+        waitUntil(5, "idle volume") { now == nil && volume == 35 }
+        player.setVolume(51)
+        waitUntil(5, "idle volume sent") { out.contains("\"volume\": 51") && volume == 51 }
+        XCTAssertFalse(out.contains("\"volume\": 10,") || out.contains("\"volume\": 10}"), out)
         XCTAssertFalse(out.contains("FAILED"), out)
     }
 

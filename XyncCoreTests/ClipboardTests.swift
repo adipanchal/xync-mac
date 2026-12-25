@@ -71,7 +71,7 @@ final class ClipboardInteropTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         let pb = FakePasteboard()
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults), advertises: false)
         let clipboard = ClipboardSync(pasteboard: pb, defaults: defaults)
         server.register(clipboard)
         var state = XyncState()

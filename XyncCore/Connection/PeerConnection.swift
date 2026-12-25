@@ -201,6 +201,8 @@ final class PeerConnection {
             case .paused: phase = .held
             case .unlicensed:
                 fail("unlicensed", "Xync's trial on this Mac has ended", reason: "no license (trial over)")
+            case .removed:
+                fail("unpaired", "This phone was removed on the Mac", reason: "'\(h.name)' was removed here")
             case .reject:
                 fail("not_paired", "This phone is not paired with this Mac. Click \"Connect a phone\" on the Mac.",
                      reason: "unknown phone '\(h.name)' (not in pairing mode)")
@@ -218,7 +220,11 @@ final class PeerConnection {
             }
             if !authenticated { authenticated = true }
             let inbound = try Framing.decodeInner(plain)
-            if let e = inbound.message as? ErrorMsg { close("phone error: \(e.code)"); return }
+            if let e = inbound.message as? ErrorMsg {
+                close("phone error: \(e.code)")
+                if e.code == "unpaired", let h = peerHello { server?.removedByPhone(h) }
+                return
+            }
             // A known phone may have lost its record. Do not promote it or flush queued work
             // before checking for its request to pair again.
             if phase != .pairing, let r = inbound.message as? PairRequest {

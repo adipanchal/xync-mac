@@ -379,41 +379,50 @@ struct WallpaperTint {
     }
 }
 
-/// The phone, drawn like a real one but no particular model (so no camera): metal edge with side buttons, thin black
-/// bezel, and a lock screen on its own home-screen wallpaper (§6.13), in its own screen shape. Dimmed when not connected.
+/// The phone, drawn like a real one but no particular model: a thin titanium band with its side buttons, an even black
+/// border, and a lock screen on its own home-screen wallpaper (§6.13), in its own screen shape. Every outline shares the
+/// screen corner's centre, as on a real phone. Dimmed when not connected.
 struct PhoneFrame: View {
     let wallpaper: NSImage?
     let screen: CGSize?
     let connected: Bool
-    /// Of the screen; the bezel and the metal edge come on top.
+    /// Of the screen; the border and the metal band come on top.
     var width: CGFloat = 80
 
     private var height: CGFloat { width / (screen.map { $0.width / $0.height } ?? (9.0 / 19.5)) }
-    private var radius: CGFloat { width * 0.155 }
-    private var bezel: CGFloat { width * 0.034 }
-    private var edge: CGFloat { width * 0.022 }
+    private var radius: CGFloat { width * 0.15 }
+    private var border: CGFloat { width * 0.03 }
+    private var band: CGFloat { max(1.25, width * 0.017) }
+    private var hairline: CGFloat { min(0.75, width * 0.005) }
 
-    /// Cool grey metal, lit from the left and catching light again at the right.
-    private var metal: LinearGradient {
-        func grey(_ w: Double) -> Color { Color(red: w * 0.96, green: w * 0.97, blue: min(w * 1.07, 1)) }
-        return LinearGradient(stops: [.init(color: grey(0.84), location: 0), .init(color: grey(0.48), location: 0.04), .init(color: grey(0.62), location: 0.5),
-                                      .init(color: grey(0.38), location: 0.96), .init(color: grey(0.74), location: 1)],
-                              startPoint: .leading, endPoint: .trailing)
+    private static func grey(_ w: Double) -> Color { Color(red: w * 0.98, green: w * 0.975, blue: w) }
+
+    /// Brushed titanium: the long sides are even, the light turns around the corners.
+    private var metal: AngularGradient {
+        let s: [(Double, Double)] = [(0, 0.40), (0.14, 0.36), (0.19, 0.24), (0.235, 0.62), (0.265, 0.62), (0.31, 0.26), (0.36, 0.44),
+                                     (0.5, 0.52), (0.64, 0.50), (0.69, 0.92), (0.735, 0.60), (0.765, 0.60), (0.81, 0.86), (0.86, 0.42), (1, 0.40)]
+        return AngularGradient(stops: s.map { .init(color: Self.grey($0.1), location: $0.0) }, center: .center)
     }
 
     var body: some View {
         screenContent
             .frame(width: width, height: height)
-            .overlay { glass }
             .clipShape(rounded(radius))
-            .padding(bezel)
-            .background(rounded(radius + bezel).fill(Color.black))
-            .padding(edge)
-            .background(rounded(radius + bezel + edge).fill(metal))
+            .padding(border)
+            .background(rounded(radius + border).fill(Color(white: 0.015)))
+            // where the glass meets the metal
+            .overlay(rounded(radius + border).strokeBorder(.white.opacity(0.10), lineWidth: hairline))
+            .padding(band)
+            .background(rounded(radius + border + band).fill(metal))
+            // the band is rounded: bright along its middle, dark where it turns away
+            .overlay(rounded(radius + border + band).strokeBorder(.black.opacity(0.45), lineWidth: hairline))
+            .overlay(rounded(radius + border + band - hairline).strokeBorder(
+                LinearGradient(colors: [.white.opacity(0.55), .white.opacity(0.12), .white.opacity(0.28)], startPoint: .topLeading, endPoint: .bottomTrailing),
+                lineWidth: hairline).padding(hairline))
             .background(alignment: .topTrailing) { sideButtons }
             .compositingGroup()
-            .shadow(color: .black.opacity(0.3), radius: 3, y: 2)
-            .shadow(color: .black.opacity(0.28), radius: 16, y: 10)
+            .shadow(color: .black.opacity(0.35), radius: width * 0.02, y: width * 0.012)
+            .shadow(color: .black.opacity(0.35), radius: width * 0.16, y: width * 0.09)
             .saturation(connected ? 1 : 0.15)
             .opacity(connected ? 1 : 0.75)
             .animation(.easeInOut(duration: 0.3), value: connected)
@@ -422,23 +431,20 @@ struct PhoneFrame: View {
 
     private func rounded(_ r: CGFloat) -> RoundedRectangle { RoundedRectangle(cornerRadius: r, style: .continuous) }
 
-    /// Volume and power, sticking out a little on the right.
+    /// Volume and power: slim, sticking out by less than the band's thickness.
     private var sideButtons: some View {
-        VStack(spacing: height * 0.04) {
-            rounded(1).fill(metal).frame(height: height * 0.12)
-            rounded(1).fill(metal).frame(height: height * 0.07)
+        let out = max(0.75, width * 0.009)
+        return VStack(spacing: height * 0.045) {
+            ForEach([0.125, 0.075], id: \.self) { part in
+                UnevenRoundedRectangle(bottomTrailingRadius: out, topTrailingRadius: out)
+                    .fill(LinearGradient(stops: [.init(color: Self.grey(0.22), location: 0), .init(color: Self.grey(0.55), location: 0.06),
+                                                 .init(color: Self.grey(0.42), location: 0.94), .init(color: Self.grey(0.16), location: 1)],
+                                         startPoint: .top, endPoint: .bottom))
+                    .frame(width: out * 2, height: height * part)
+            }
         }
-        .frame(width: 4)
-        .padding(.top, height * 0.2)
-        .offset(x: 1.5)
-    }
-
-    /// Light falling across the glass from the top left.
-    private var glass: some View {
-        LinearGradient(stops: [.init(color: .white.opacity(0.22), location: 0), .init(color: .white.opacity(0.06), location: 0.3),
-                               .init(color: .white.opacity(0), location: 0.301)],
-                       startPoint: .topLeading, endPoint: .bottomTrailing)
-            .allowsHitTesting(false)
+        .padding(.top, height * 0.21)
+        .offset(x: out)
     }
 
     private var screenContent: some View {
@@ -449,40 +455,47 @@ struct PhoneFrame: View {
                 LinearGradient(colors: [Color(red: 0.51, green: 0.39, blue: 1), Color(red: 0.2, green: 0.14, blue: 0.5)], startPoint: .top, endPoint: .bottom)
             }
             if connected {
+                // lock screens darken the wallpaper a little behind the clock
+                LinearGradient(stops: [.init(color: .black.opacity(0.22), location: 0), .init(color: .black.opacity(0.10), location: 0.3),
+                                       .init(color: .clear, location: 0.5), .init(color: .black.opacity(0.12), location: 1)],
+                               startPoint: .top, endPoint: .bottom)
                 clock
-                VStack(spacing: width * 0.06) {
-                    HStack { shortcut("phone.fill"); Spacer(); shortcut("camera.fill") }.padding(.horizontal, width * 0.09)
-                    Capsule().fill(Color.white.opacity(0.85)).frame(width: width * 0.32, height: max(1, width * 0.016))
-                }
-                .padding(.bottom, width * 0.045)
-                .frame(maxHeight: .infinity, alignment: .bottom)
+                Capsule().fill(.white.opacity(0.8)).frame(width: width * 0.28, height: max(0.75, width * 0.011))
+                    .padding(.bottom, width * 0.04)
+                    .frame(maxHeight: .infinity, alignment: .bottom)
             } else {
                 Image(systemName: "iphone.slash").font(.system(size: width * 0.32, weight: .light)).foregroundStyle(.white.opacity(0.85))
                     .frame(maxHeight: .infinity)
             }
+            camera
         }
+    }
+
+    /// A hole in the screen with a lens in it.
+    private var camera: some View {
+        Circle().fill(.black)
+            .overlay {
+                Circle().fill(RadialGradient(colors: [Color(red: 0.16, green: 0.18, blue: 0.30), .black], center: .init(x: 0.4, y: 0.35),
+                                             startRadius: 0, endRadius: width * 0.014))
+                    .padding(width * 0.012)
+            }
+            .frame(width: width * 0.052, height: width * 0.052)
+            .padding(.top, width * 0.045)
     }
 
     private var clock: some View {
         TimelineView(.everyMinute) { ctx in
-            VStack(spacing: 0) {
-                Text(ctx.date, format: .dateTime.weekday(.abbreviated).day().month(.abbreviated))
-                    .font(.system(size: width * 0.09, weight: .medium))
+            VStack(spacing: width * 0.005) {
+                Text(ctx.date, format: .dateTime.weekday(.abbreviated).day().month(.wide))
+                    .font(.system(size: width * 0.068, weight: .medium)).opacity(0.92)
                 Text(ctx.date, format: .dateTime.hour(.defaultDigits(amPM: .omitted)).minute())
-                    .font(.system(size: width * 0.3, weight: .semibold, design: .rounded))
+                    .font(.system(size: width * 0.29, weight: .regular)).tracking(-width * 0.008)
             }
             .lineLimit(1).minimumScaleFactor(0.6)
-            .padding(.horizontal, 6)
+            .padding(.horizontal, width * 0.06)
             .foregroundStyle(.white)
-            .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
-            .padding(.top, width * 0.2)
+            .padding(.top, width * 0.23)
         }
-    }
-
-    private func shortcut(_ symbol: String) -> some View {
-        Image(systemName: symbol).font(.system(size: width * 0.07, weight: .medium)).foregroundStyle(.white)
-            .frame(width: width * 0.165, height: width * 0.165)
-            .background(Circle().fill(Color.black.opacity(0.28)))
     }
 }
 

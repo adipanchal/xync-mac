@@ -59,7 +59,7 @@ final class SmsCallsInteropTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: tmp) }
 
         let sms = SmsFeature(), calls = CallsFeature(), phoneBook = PhoneBookFeature()
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults), advertises: false)
         server.register(sms); server.register(phoneBook); server.register(calls)
         var state = XyncState()
         server.onState = { state = $0 }

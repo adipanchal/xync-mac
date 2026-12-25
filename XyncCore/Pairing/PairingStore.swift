@@ -44,10 +44,21 @@ public final class PairingStore {
     public func save(_ hello: Hello) {
         phones.removeAll { $0.deviceId == hello.deviceId }
         phones.append(PairedPhone(deviceId: hello.deviceId, identityPub: hello.identityPub, name: hello.name, platform: hello.platform, epoch: UUID()))
+        removed[hello.deviceId] = nil
         persist()
     }
 
-    public func forget(_ deviceId: String) {
+    /// Phones the user removed here (deviceId → identityPub), to tell those that were away (§4.14).
+    private var removed: [String: String] {
+        get { defaults.dictionary(forKey: "removedPhones") as? [String: String] ?? [:] }
+        set { defaults.set(newValue, forKey: "removedPhones") }
+    }
+
+    func wasRemoved(_ hello: Hello) -> Bool { removed[hello.deviceId] == hello.identityPub }
+
+    /// `tell`: the phone doesn't know yet (§4.14).
+    public func forget(_ deviceId: String, tell: Bool = false) {
+        if tell, let p = phones.first(where: { $0.deviceId == deviceId }) { removed[deviceId] = p.identityPub }
         phones.removeAll { $0.deviceId == deviceId }
         setPaused(deviceId, false)
         persist()

@@ -23,25 +23,27 @@ struct MainWindow: View {
                 LicenseSheet(license: model.license, key: model.licenseSheet ?? "")
                     .environmentObject(model)
             }
+            .background { inDock }
+    }
+
+    /// In the Dock for as long as the window is open. On the window as a whole, not on what it shows: when that changes
+    /// (setup ↔ the pages), the new view appears before the old one disappears, which took Xync out of the Dock.
+    private var inDock: some View {
+        Color.clear
+            .onAppear {
+                NSApp.setActivationPolicy(.regular)
+                DispatchQueue.main.async { NSApp.activate() }
+            }
+            .onDisappear { NSApp.setActivationPolicy(.accessory) }
     }
 
     @ViewBuilder private var content: some View {
         if model.license.status.locked {
             TrialEndedView(license: model.license)
                 .frame(minWidth: 760, minHeight: 500)
-                .onAppear {
-                    NSApp.setActivationPolicy(.regular)
-                    DispatchQueue.main.async { NSApp.activate() }
-                }
-                .onDisappear { NSApp.setActivationPolicy(.accessory) }
         } else if model.showSetup {
             SetupWizard()
                 .frame(minWidth: 760, minHeight: 560)
-                .onAppear {
-                    NSApp.setActivationPolicy(.regular)
-                    DispatchQueue.main.async { NSApp.activate() }
-                }
-                .onDisappear { NSApp.setActivationPolicy(.accessory) }
         } else {
             pages.id(model.state.selectionID)
         }
@@ -65,11 +67,6 @@ struct MainWindow: View {
         }
         .frame(minWidth: 760, minHeight: 500)
         .background(SidebarToggleLabel(shown: sidebarShown, page: model.section))
-        .onAppear {
-            NSApp.setActivationPolicy(.regular)
-            DispatchQueue.main.async { NSApp.activate() }
-        }
-        .onDisappear { NSApp.setActivationPolicy(.accessory) }
     }
 }
 

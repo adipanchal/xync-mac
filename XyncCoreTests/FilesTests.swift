@@ -57,7 +57,7 @@ final class FilesInteropTests: XCTestCase {
         let pairing = PairingStore(defaults: defaults)
         pairing.save(Hello(deviceId: "phone", name: "phone", platform: "android",
                            protocolVersion: protocolVersion, identityPub: "key", ephemeralPub: ""))
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: pairing)
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: pairing, advertises: false)
         let files = FilesFeature(directory: tmp)
         server.register(files)
         server.queue.sync {
@@ -107,7 +107,7 @@ final class FilesInteropTests: XCTestCase {
         let pairing = PairingStore(defaults: defaults)
         pairing.save(Hello(deviceId: "phone", name: "phone", platform: "android",
                            protocolVersion: protocolVersion, identityPub: "key", ephemeralPub: ""))
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: pairing)
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: pairing, advertises: false)
         let files = FilesFeature(directory: tmp)
         server.register(files)
         let urls = (0..<5).map { tmp.appendingPathComponent("\($0).txt") }
@@ -141,7 +141,7 @@ final class FilesInteropTests: XCTestCase {
         let pairing = PairingStore(defaults: defaults)
         pairing.save(Hello(deviceId: "phone", name: "phone", platform: "android",
                            protocolVersion: protocolVersion, identityPub: "key", ephemeralPub: ""))
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: pairing)
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: pairing, advertises: false)
         let files = FilesFeature(directory: tmp)
         server.register(files)
         let urls = (0..<3).map { tmp.appendingPathComponent("\($0).txt") }
@@ -186,7 +186,7 @@ final class FilesInteropTests: XCTestCase {
             try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: url.path)
         }
         let files = FilesFeature(directory: downloads)
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults), advertises: false)
         server.register(files)
         server.queue.sync {}
         XCTAssertTrue(fm.fileExists(atPath: unrelated.path))
@@ -214,7 +214,7 @@ final class FilesInteropTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: tmp) }
 
         let files = FilesFeature(directory: tmp.appendingPathComponent("mac-downloads"))
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults), advertises: false)
         server.register(files)
         var state = XyncState()
         server.onState = { state = $0 }

@@ -153,7 +153,7 @@ final class InteropTests: XCTestCase {
         let suite = "xync-tests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults), advertises: false)
         var latest = XyncState()
         let gotPort = expectation(description: "listening")
         let gotPrompt = expectation(description: "pairing prompt")

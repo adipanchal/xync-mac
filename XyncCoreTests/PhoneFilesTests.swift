@@ -53,7 +53,7 @@ final class PhoneFilesInteropTests: XCTestCase {
 
         let files = FilesFeature(directory: tmp.appendingPathComponent("mac-downloads"))
         let phoneFiles = PhoneFilesFeature(files: files)
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults), advertises: false)
         server.register(files); server.register(phoneFiles)
         var state = XyncState()
         server.onState = { state = $0 }

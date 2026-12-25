@@ -20,7 +20,7 @@ final class ConnectionInteropTests: XCTestCase {
         let suite = "xync-tests-\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults), advertises: false)
         defer { server.stop() }
         var state = XyncState()
         server.onState = { state = $0 }
@@ -45,7 +45,7 @@ final class ConnectionInteropTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults), advertises: false)
         var state = XyncState()
         var sawCode = false
         server.onState = { state = $0; if $0.pairing != nil { sawCode = true } }
@@ -103,7 +103,7 @@ final class ConnectionInteropTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults), advertises: false)
         var state = XyncState()
         server.onState = { state = $0 }
         server.start()
@@ -160,7 +160,7 @@ final class ConnectionInteropTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: stateDir) }
 
         let store = PairingStore(defaults: defaults)
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: store)
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: store, advertises: false)
         var state = XyncState()
         server.onState = { state = $0 }
         server.start()
@@ -215,13 +215,40 @@ final class ConnectionInteropTests: XCTestCase {
         waitUntil(8, "paired again") { state.phones.first?.connected == true }
         XCTAssertEqual(state.phones.first?.paused, false)
 
-        // Remove on the Mac, then pair again while the phone still remembers it
+        // Remove on the Mac: the phone forgets it too (§4.14), and pairing again starts afresh
+        func told() -> Int { out.components(separatedBy: "removed this device: forgotten here too").count - 1 }
+        func pairAgain(_ what: String) {
+            say("pair")
+            server.startPairingMode()
+            waitUntil(35, "pairing prompt \(what)") { state.pairing != nil }
+            server.confirmPairing(connectionId: state.pairing!.connectionId)
+            waitUntil(8, "connected \(what)") { state.phones.first?.connected == true }
+        }
         server.forget(deviceId: id)
         waitUntil(5, "removed") { state.phones.isEmpty }
-        server.startPairingMode()
-        waitUntil(35, "pairing prompt after removal") { state.pairing != nil }
-        server.confirmPairing(connectionId: state.pairing!.connectionId)
-        waitUntil(8, "connected after removal") { state.phones.first?.connected == true }
+        waitUntil(5, "the phone forgot the Mac") { told() == 1 }
+        pairAgain("after removal")
+
+        // Remove on the Mac while the phone is away: it's told when it comes back
+        server.disconnect(deviceId: id)
+        waitUntil(5, "phone away") { state.phones.first?.connected == false }
+        server.forget(deviceId: id)
+        waitUntil(5, "removed while away") { state.phones.isEmpty }
+        XCTAssertEqual(told(), 1)
+        waitUntil(35, "the phone forgot the Mac once back") { told() == 2 }
+        pairAgain("after removal while away")
+
+        // Remove on the phone: gone here too
+        say("remove")
+        waitUntil(8, "removed by the phone") { state.phones.isEmpty }
+        XCTAssertTrue(PairingStore(defaults: defaults).phones.isEmpty, "also after a restart")
+        pairAgain("after removal on the phone")
+
+        // ...also while it's disconnected here (held, §4.11)
+        server.disconnect(deviceId: id)
+        waitUntil(5, "held") { state.phones.first?.connected == false }
+        say("remove")
+        waitUntil(35, "removed by a held phone") { state.phones.isEmpty }
     }
 
     /// No trial and no license (§4.13): the open session ends with `unlicensed`, retries are turned away,
@@ -235,7 +262,7 @@ final class ConnectionInteropTests: XCTestCase {
         let stateDir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
         defer { try? FileManager.default.removeItem(at: stateDir) }
 
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults), advertises: false)
         var state = XyncState()
         server.onState = { state = $0 }
         server.start()
@@ -277,7 +304,7 @@ final class SecurityBoundaryTests: XCTestCase {
     private let suite = "xync-tests-" + UUID().uuidString
     private lazy var defaults = UserDefaults(suiteName: suite)!
     private lazy var pairing = PairingStore(defaults: defaults)
-    private lazy var server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: pairing)
+    private lazy var server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: pairing, advertises: false)
 
     override func tearDown() {
         server.stop()
@@ -304,6 +331,25 @@ final class SecurityBoundaryTests: XCTestCase {
             server.sendAction(SmsSend(address: "100", body: "late"), to: "a")
             pairing.save(phone("a"))
             XCTAssertTrue(server.queue(for: "a").forResend().isEmpty)
+        }
+    }
+
+    func testRemovedPhoneIsToldUntilPairedAgain() {
+        pairing.save(phone("a"))
+        XCTAssertEqual(server.queue.sync { server.classify(phone("a")) }, .known)
+        server.forget(deviceId: "a")
+        server.queue.sync {
+            XCTAssertEqual(server.classify(phone("a")), .removed)
+            var other = phone("a")
+            other.identityPub = "another key"
+            XCTAssertEqual(server.classify(other), .reject, "only the phone itself")
+            XCTAssertEqual(server.classify(phone("b")), .reject)
+            server.removedByPhone(other)
+            pairing.save(phone("a"))
+            server.removedByPhone(other)
+            XCTAssertEqual(server.classify(phone("a")), .known, "another key can't remove it")
+            server.removedByPhone(phone("a"))
+            XCTAssertEqual(server.classify(phone("a")), .reject, "it already knows")
         }
     }
 

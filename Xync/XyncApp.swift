@@ -20,10 +20,10 @@ struct XyncApp: App {
     }
 
     var body: some Scene {
-        // hidden until the setup wizard is done, and whenever it's switched off in Settings
+        // hidden until the first setup is done, and whenever it's switched off in Settings
         MenuBarExtra("Xync", image: "MenuBarIcon", isInserted: Binding(
-            get: { showInMenuBar && !model.showSetup },
-            set: { if !model.showSetup { showInMenuBar = $0 } } // ⌘-dragged out of the menu bar
+            get: { showInMenuBar && !model.firstSetup },
+            set: { if !model.firstSetup { showInMenuBar = $0 } } // ⌘-dragged out of the menu bar
         )) {
             MenuView()
                 .id(model.state.selectionID)
@@ -78,10 +78,15 @@ final class AppModel: ObservableObject {
     /// No phone yet: the window shows the setup wizard instead of the pages. Read from the saved pairings
     /// at launch, so a paired Mac never flashes the wizard.
     @Published var showSetup = PairingStore().phones.isEmpty   // stored as JSON data, so read it the way the store does
+    /// No phone was ever connected: no menu bar icon yet. Removing the phone later shows the wizard again but keeps the
+    /// icon, or Xync would seem to have quit once its window is closed.
+    @Published private(set) var firstSetup = PairingStore().phones.isEmpty && !UserDefaults.standard.bool(forKey: "setupDone")
     @Published private(set) var phoneScreen: CGSize?
     let player = PlayerFeature()
     /// What the phone is playing (§6.14); nil = nothing.
     @Published private(set) var nowPlaying: NowPlaying?
+    /// The phone's volume, also while nothing plays; nil = it can't be changed from here.
+    @Published private(set) var phoneVolume: Int?
     /// When Home's sections last had something new, for its automatic order. Not published: Home reads it when it opens.
     private(set) var homeActivity = HomeActivityLog()
     /// `nowPlaying`'s artwork, decoded once per picture.
@@ -159,6 +164,9 @@ final class AppModel: ObservableObject {
                 }
             }
         }
+        player.onVolume = { [weak self] v in
+            DispatchQueue.main.async { MainActor.assumeIsolated { if self?.phoneVolume != v { self?.phoneVolume = v } } }
+        }
         server.register(findPhone)
         findPhone.onChange = { [weak self] on in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.phoneRinging = on } }
@@ -199,6 +207,7 @@ final class AppModel: ObservableObject {
         }
         homeActivity.transfers(state.transfers, s.transfers)
         state = s
+        if !s.phones.isEmpty, !hadPhones { UserDefaults.standard.set(true, forKey: "setupDone") }
         // the last phone was removed (not the empty list before the saved phones load at launch)
         if hadPhones, s.phones.isEmpty, !showSetup { showSetup = true }
         if showSetup, !hadPhones, !s.phones.isEmpty {
@@ -208,6 +217,7 @@ final class AppModel: ObservableObject {
                 withAnimation(.easeInOut(duration: 0.35)) {
                     self.section = .home
                     self.showSetup = false
+                    self.firstSetup = false
                 }
             }
         }

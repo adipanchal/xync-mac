@@ -46,10 +46,15 @@ public final class PlayerFeature: XyncFeature {
     /// What the phone last said (server queue); the UI may show a guess on top until the next message.
     private var confirmed: [String: NowPlaying] = [:]
     private var shown: NowPlaying?
+    /// The media volume of phones that play nothing: what they last said, and what's shown for the selected one.
+    private var idleVolumes: [String: Int] = [:]
+    private var idleVolume: Int?
     private var volumeTimer: DispatchWorkItem?
 
     /// Called on the server queue; nil = nothing playing.
     public var onChange: ((NowPlaying?) -> Void)?
+    /// Called on the server queue: the phone's volume (0–100), playing or not; nil = it can't be changed.
+    public var onVolume: ((Int?) -> Void)?
 
     public init() {}
 
@@ -60,12 +65,20 @@ public final class PlayerFeature: XyncFeature {
         volumeTimer?.cancel()
         volumeTimer = nil
         pendingVolume = nil
-        set(server?.selectedDeviceId.flatMap { confirmed[$0] })
+        showConfirmed()
+    }
+
+    /// What the selected phone last said, without any guess.
+    private func showConfirmed() {
+        let d = server?.selectedDeviceId
+        idleVolume = d.flatMap { idleVolumes[$0] }
+        set(d.flatMap { confirmed[$0] })
     }
 
     public func disconnected(_ deviceId: String) {
         art[deviceId] = nil
         confirmed[deviceId] = nil
+        idleVolumes[deviceId] = nil
         if server?.selectedDeviceId == deviceId { selectionChanged() }
     }
 
@@ -77,9 +90,11 @@ public final class PlayerFeature: XyncFeature {
         guard let m = message as? PlayerState else { return .notMine }
         guard m.active else {
             confirmed[deviceId] = nil
-            if server?.selectedDeviceId == deviceId { selectionChanged() }
+            idleVolumes[deviceId] = m.volume.map { min(100, max(0, $0)) }
+            if server?.selectedDeviceId == deviceId { showConfirmed() }
             return .handled(nil)
         }
+        idleVolumes[deviceId] = nil
         if let key = m.artKey, !payload.isEmpty, payload.count <= 150 * 1024 { art[deviceId] = (key, payload) }
         let jpeg = m.artKey.flatMap { key in art[deviceId].flatMap { $0.key == key ? $0.jpeg : nil } }
         let now = NowPlaying(deviceId: deviceId, app: m.app, appName: m.appName, title: m.title, artist: m.artist, album: m.album,
@@ -88,6 +103,7 @@ public final class PlayerFeature: XyncFeature {
                              artKey: m.artKey, artwork: jpeg, since: Date())
         let old = confirmed.updateValue(now, forKey: deviceId)
         guard server?.selectedDeviceId == deviceId else { return .handled(nil) }
+        idleVolume = nil
         if old?.title != now.title || old?.playing != now.playing || old?.app != now.app {
             Log.write("now playing: \(now.playing ? "▶" : "⏸") \(now.appName ?? now.app ?? "?")")
         }
@@ -98,6 +114,7 @@ public final class PlayerFeature: XyncFeature {
     private func set(_ p: NowPlaying?) {
         shown = p
         onChange?(p)
+        onVolume?(p == nil ? idleVolume : p?.volume)
     }
 
     // MARK: UI (any thread)
@@ -122,15 +139,17 @@ public final class PlayerFeature: XyncFeature {
     public func setVolume(_ v: Int) {
         let v = min(100, max(0, v))
         server?.forSelection { [self] in
-            guard var p = shown else { return }
-            p.volume = v
+            guard let d = server?.selectedDeviceId, shown != nil || idleVolume != nil else { return }
+            if shown == nil { idleVolume = v }
+            var p = shown
+            p?.volume = v
             set(p)
             guard volumeTimer == nil else { pendingVolume = v; return }
-            send(PlayerControl(action: "volume", volume: v), to: p.deviceId)
+            send(PlayerControl(action: "volume", volume: v), to: d)
             let w = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 volumeTimer = nil
-                if let v = pendingVolume, let d = shown?.deviceId { pendingVolume = nil; send(PlayerControl(action: "volume", volume: v), to: d) }
+                if let v = pendingVolume, let d = server?.selectedDeviceId { pendingVolume = nil; send(PlayerControl(action: "volume", volume: v), to: d) }
             }
             volumeTimer = w
             server?.queue.asyncAfter(deadline: .now() + 0.15, execute: w)
@@ -154,6 +173,6 @@ public final class PlayerFeature: XyncFeature {
     public func actionCompleted(_ message: any XyncMessage, ok: Bool, error: String?, deviceId: String) {
         guard !ok, let m = message as? PlayerControl, server?.selectedDeviceId == deviceId else { return }
         Log.write("player \(m.action) refused: \(error ?? "?")")
-        set(confirmed[deviceId]) // take back the guess
+        showConfirmed() // take back the guess
     }
 }

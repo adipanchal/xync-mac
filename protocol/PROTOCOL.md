@@ -238,7 +238,7 @@ After hellos, each side classifies the peer **on its own**:
 | yes | — | **paired session**: send `sync.snapshot` |
 | yes, but the Mac's user disconnected it (Mac only) | — | **held**: see §4.11 |
 | no | on | **pairing session**: send `pair.request` |
-| no | off | send `error {code:"not_paired"}` (encrypted) and close |
+| no | off | send `error {code:"not_paired"}` (encrypted) and close; `unpaired` if my user removed this peer (§4.14) |
 
 * A known `deviceId` with a different `identityPub` counts as **unknown**.
 * If a side in a paired session receives `pair.request`, the peer has lost its pairing:
@@ -365,6 +365,26 @@ checked on the Mac only; nothing about it goes over this protocol.
   with a hint to buy or enter a license on the Mac, and keep retrying on the refused schedule, so the
   phone reconnects by itself once the Mac is licensed. Stay paired.
 
+### 4.14 Removing a device removes it on both sides
+
+Whoever's user removes the other device tells it with `error {code:"unpaired"}`, **encrypted**. A side that
+receives it from a peer it has paired forgets that peer too, exactly as if its own user had removed it, but
+sends nothing back.
+
+* Believe it only from a decrypted frame, never from the plaintext fallback of §5.6, or anyone on the network
+  could remove a device. It says something only about the peer that sent it. From a peer that isn't paired it
+  means the same as `not_paired`.
+* **On the Mac:** it sends it on the open session and closes. It also remembers the phone's `deviceId` and
+  `identityPub`: a phone that was away gets the same answer, instead of `not_paired`, when it next connects
+  (§4.7). Pairing with the phone again clears that.
+* **On the phone:** it forgets the Mac at once, then opens a new connection to it, sends `unpaired` as its first
+  encrypted frame after the hellos, and waits for the Mac to close. If the Mac can't be reached (or answers
+  `unlicensed`), the phone remembers its `deviceId`, `identityPub` and last address and tries again when it
+  next sees that Mac, at most every 30 s. Pairing with that Mac again clears that; nothing is sent while a
+  pairing is under way. A Mac replaced by pairing with another one (§4.8) is told in the same way.
+* A Mac takes it as the first frame of a **held** phone (§4.11) too.
+* An older app doesn't know the code: it closes and keeps its record, as before.
+
 ---
 
 ## 5. Session rules
@@ -454,7 +474,7 @@ has not derived session keys yet (`version_mismatch`, `handshake_failed`), other
 **encrypted**. Until a receiver has decrypted its first frame from the peer, if decryption
 fails it MAY try to parse the body as a plaintext inner frame holding an `error`, only
 to show the reason, and then closes anyway. Codes: `version_mismatch`, `not_paired`, `pairing_timeout`,
-`pairing_rejected`, `handshake_failed`, `replaced`, `paused` (§4.11), `unlicensed` (§4.13), `protocol_error`.
+`pairing_rejected`, `handshake_failed`, `replaced`, `paused` (§4.11), `unlicensed` (§4.13), `unpaired` (§4.14), `protocol_error`.
 
 ---
 
@@ -1004,8 +1024,10 @@ session) and can play, pause, skip, seek and change its volume.
   the position moved on; the Mac counts it forward itself from when the message arrived:
   `positionMs + speed × elapsed` while `playing` (`speed` defaults to 1). At most one message per 300 ms
   (the last one wins).
-* `active: false` = nothing to control (no media session, or the last one ended); then no other fields
-  and `payloadSize` 0. The Mac hides its player.
+* `active: false` = nothing to control (no media session, or the last one ended); then no other field but
+  `volume?`, and `payloadSize` 0. The Mac hides its player.
+  * Its `volume` is the phone's **media volume**, so it can be changed while nothing plays. Omitted when it
+    can't be (fixed volume, Now playing switched off, no Notification access) and by older phone apps.
 * The session shown: the first media session that is playing, else the one Android ranks first (the most
   recent). A paused session stays until its app ends it.
 * `actions` = what the app allows right now; the Mac greys out the rest. `durationMs` is omitted when
@@ -1017,7 +1039,8 @@ session) and can play, pause, skip, seek and change its volume.
   enlarged) so its longer side is at most **512 px**, and at most **150 KiB**.
 * **`player.control`**: an action, acked once Android accepted it, not queued (fails at once if offline;
   a play button pressed on a disconnected Mac means nothing later). Errors: `not_found` (no session any
-  more), `unsupported` (the app doesn't allow that action), `failed`. The resulting change arrives as a
+  more), `unsupported` (the app doesn't allow that action), `failed`. `volume` without a session sets the
+  phone's media volume. The resulting change arrives as a
   new `player.state`; the Mac may show it early (e.g. flip the play button) and correct it when that comes.
 * Android: `MediaSessionManager.getActiveSessions` with the notification listener's component (works
   while Notification access is on; without it the phone sends `active: false`), `MediaController` for the

@@ -40,6 +40,7 @@ confirm / reject                  answer the pairing code
 drop                              kill the connection (the phone side reconnects with backoff)
 resend <id-prefix>                re-send an unacked action with the same id (tests dedupe)
 pause / unpause                   (mac) disconnect the phone without unpairing (§4.11)
+remove                            remove the other side, and tell it (§4.14); `forget` tells nobody
 resume                            (phone) reconnect as if the user had asked (§4.11)
 status | pair | forget | quit
 ```

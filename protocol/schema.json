@@ -42,7 +42,7 @@
                           "deviceId": "uuid", "name": "string", "platform": "enum:macos|android",
                           "protocolVersion": "int", "identityPub": "b64", "ephemeralPub": "b64" } },
     "error":          { "dir": "both", "phase": "any", "fields": {
-                          "code": "enum:version_mismatch|not_paired|pairing_timeout|pairing_rejected|handshake_failed|replaced|paused|unlicensed|protocol_error",
+                          "code": "enum:version_mismatch|not_paired|pairing_timeout|pairing_rejected|handshake_failed|replaced|paused|unlicensed|unpaired|protocol_error",
                           "message?": "string" } },
 
     "pair.request":   { "dir": "both", "phase": "pairing", "fields": { "proof?": "string" } },

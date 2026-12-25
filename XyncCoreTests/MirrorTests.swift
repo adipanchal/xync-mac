@@ -105,7 +105,7 @@ final class MirrorInteropTests: XCTestCase {
         }
         let files = FilesFeature(directory: tmp.appendingPathComponent("downloads"))
         let mirror = MirrorFeature(files: files, dragFolder: tmp.appendingPathComponent("dragged"))
-        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults))
+        let server = XyncServer(identity: IdentityStore(ephemeral: ()), pairing: PairingStore(defaults: defaults), advertises: false)
         server.register(files)
         server.register(mirror)
         var state = XyncState()
